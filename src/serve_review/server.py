@@ -188,6 +188,7 @@ class ReviewServer:
                 review,
                 source_revision=status["current"],
                 expected_revision=workspace["revision"],
+                expected_source=workspace["source"],
             )
         except WorkspaceConflict as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)

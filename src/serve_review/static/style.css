@@ -1317,6 +1317,26 @@ mark.attention-flag {
     font-style: italic;
 }
 
+.workspace-pending {
+    padding: 4px 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--amber);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    cursor: pointer;
+}
+
+.workspace-variants {
+    max-width: 190px;
+    padding: 4px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+}
+
 .tab-dismiss {
     margin-left: 6px;
     padding: 0 3px;

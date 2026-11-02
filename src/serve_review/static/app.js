@@ -529,7 +529,7 @@
         saveDraft();
         const localDraft = oldReview.draft;
         const controls = Array.from(document.querySelectorAll(
-            '#app button, #app input, #app textarea, #tab-bar button, #workspace-notices button'),
+            '#app button, #app input, #app textarea, #tab-bar button, #tab-bar select, #workspace-notices button'),
             control => [control, control.disabled]);
         controls.forEach(([control]) => { control.disabled = true; });
         try {
@@ -2047,7 +2047,7 @@
         const state = draftState(id, submittedReview);
         state.submitting = true;
         const controls = Array.from(document.querySelectorAll(
-            '#app button, #app input, #app textarea, #tab-bar button, #workspace-notices button'),
+            '#app button, #app input, #app textarea, #tab-bar button, #tab-bar select, #workspace-notices button'),
             control => [control, control.disabled]);
         controls.forEach(([control]) => { control.disabled = true; });
         try {
@@ -2132,12 +2132,30 @@
             bar.id = 'tab-bar';
             document.body.insertBefore(bar, document.getElementById('app'));
         }
+        const focusedIdentity = bar.contains(document.activeElement) &&
+            document.activeElement.classList.contains('workspace-variants')
+            ? document.activeElement.dataset.workspaceIdentity : null;
+        let focusedSelect = null;
         bar.innerHTML = '';
         // Sort by submitted_at ascending so order is stable
         const sorted = Array.from(reviews.values()).sort(
             (a, b) => a.summary.submitted_at - b.summary.submitted_at
         );
+        const groups = [];
+        const workspaceGroups = new Map();
         for (const review of sorted) {
+            const identity = review.summary.workspace && review.summary.workspace_identity;
+            let group = identity && workspaceGroups.get(identity);
+            if (!group) {
+                group = [];
+                groups.push(group);
+                if (identity) workspaceGroups.set(identity, group);
+            }
+            group.push(review);
+        }
+        for (const members of groups) {
+            const review = members.find(item => item.summary.id === activeReviewId) ||
+                members.find(item => item.summary.status === 'pending') || members[0];
             const group = document.createElement('div');
             group.className = 'review-tab-group';
             const tab = document.createElement('button');
@@ -2159,6 +2177,35 @@
             tab.addEventListener('click', () => switchTab(review.summary.id));
             group.appendChild(tab);
 
+            if (members.length > 1) {
+                const pending = members.find(item => item.summary.status === 'pending');
+                if (pending && review.summary.status !== 'pending') {
+                    const indicator = document.createElement('button');
+                    indicator.className = 'workspace-pending';
+                    indicator.textContent = 'Pending';
+                    indicator.setAttribute('aria-label', 'Open pending workspace ' + pending.summary.id.slice(0, 12));
+                    indicator.addEventListener('click', () => switchTab(pending.summary.id));
+                    group.appendChild(indicator);
+                }
+                const select = document.createElement('select');
+                select.className = 'workspace-variants';
+                select.dataset.workspaceIdentity = review.summary.workspace_identity;
+                if (select.dataset.workspaceIdentity === focusedIdentity) focusedSelect = select;
+                select.setAttribute('aria-label', 'Saved workspaces for ' + branch);
+                select.title = 'These saved workspaces have separate drafts and decisions';
+                for (const member of members) {
+                    const option = document.createElement('option');
+                    option.value = member.summary.id;
+                    const decision = member.summary.decision?.decision;
+                    option.textContent = 'Workspace ' + member.summary.id.slice(0, 12) +
+                        ' (' + member.summary.status + (decision ? ', ' + decision : ', no decision') + ')';
+                    option.selected = member === review;
+                    select.appendChild(option);
+                }
+                select.addEventListener('change', () => switchTab(select.value));
+                group.appendChild(select);
+            }
+
             if (review.summary.status === 'pending' && !review.summary.workspace) {
                 const dismiss = document.createElement('button');
                 dismiss.className = 'tab-dismiss';
@@ -2174,14 +2221,15 @@
                 const remove = document.createElement('button');
                 remove.className = 'tab-dismiss remove-workspace';
                 remove.textContent = '×';
-                remove.title = 'Remove this workspace';
-                remove.setAttribute('aria-label', 'Remove workspace ' + branch);
+                remove.title = 'Remove workspace ' + review.summary.id.slice(0, 12);
+                remove.setAttribute('aria-label', 'Remove workspace ' + branch + ' ' + review.summary.id.slice(0, 12));
                 remove.addEventListener('click', () => removeWorkspace(review.summary.id));
                 group.appendChild(remove);
             }
 
             bar.appendChild(group);
         }
+        if (focusedSelect) focusedSelect.focus({ preventScroll: true });
     }
 
     function showRemovedReview(id) {
@@ -2224,7 +2272,8 @@
 
     async function removeWorkspace(id) {
         if (draftStates.get(activeReviewId)?.submitting) return;
-        if (!window.confirm('Remove this workspace and this tab\'s draft? Drafts in other tabs are kept.')) return;
+        const name = id ? ' ' + id.slice(0, 12) : '';
+        if (!window.confirm('Remove workspace' + name + ' and this tab\'s draft? Drafts in other tabs are kept.')) return;
         const data = mode === 'daemon' ? reviews.get(id)?.fullData : reviewData;
         removingWorkspaces.add(id);
         try {

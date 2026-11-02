@@ -729,6 +729,7 @@ class TestWorkspaceEndpoints:
     def source_state(
         self, monkeypatch: pytest.MonkeyPatch, sample_review: ReviewRequest, tmp_path: Path
     ) -> tuple[dict, dict]:
+        subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
         current = {
             "base": "b" * 40,
             "head": sample_review.push_info.local_sha,
@@ -754,6 +755,96 @@ class TestWorkspaceEndpoints:
         response = await client.get(f"/api/queue/{review_id}")
         assert response.status_code == 200
         return review_id, response.json()
+
+    async def test_linked_worktrees_share_tab_and_wake_both_waiters(
+        self,
+        tmp_path: Path,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+    ) -> None:
+        repo = tmp_path / "repo"
+        linked = tmp_path / "linked"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        git("init", "-b", "main")
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        )
+        git("switch", "-c", "feature")
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "feature",
+        )
+        sample_review.push_info = replace(
+            sample_review.push_info, local_sha=git("rev-parse", "HEAD")
+        )
+        git("switch", "main")
+        git("worktree", "add", "--detach", str(linked), "feature")
+        source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+        first = await client.post(
+            "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+        )
+        assert first.status_code == 201
+        review_id = first.json()["review_id"]
+        first_waiter = asyncio.create_task(
+            daemon.queue.wait_for_decision(review_id, first.json()["waiter_token"])
+        )
+        second = await client.post(
+            "/api/queue",
+            json={
+                "review": sample_review.to_dict(),
+                "source": {**source, "repo_path": str(linked)},
+            },
+        )
+        assert second.status_code == 201
+        other_id = second.json()["review_id"]
+        second_waiter = asyncio.create_task(
+            daemon.queue.wait_for_decision(other_id, second.json()["waiter_token"])
+        )
+        review = (await client.get(f"/api/queue/{review_id}")).json()
+        try:
+            assert other_id == review_id
+            assert first.json()["waiter_token"] != second.json()["waiter_token"]
+            queue = await client.get("/api/queue")
+            assert queue.status_code == 200
+            assert len(queue.json()) == 1
+            response = await client.post(
+                f"/api/queue/{review_id}/approve",
+                json={
+                    "snapshot_id": review["snapshot_id"],
+                    "expected_draft": review["draft"],
+                    "expected_draft_version": review["draft_version"],
+                },
+            )
+            assert response.status_code == 200
+            assert (await asyncio.wait_for(first_waiter, 1)).decision == Decision.APPROVE
+            assert (await asyncio.wait_for(second_waiter, 1)).decision == Decision.APPROVE
+        finally:
+            for waiter in (first_waiter, second_waiter):
+                if not waiter.done():
+                    waiter.cancel()
 
     @pytest.mark.parametrize("transition", ["decision", "refresh", "submit"])
     async def test_orphaned_workspace_keeps_waiting_clients(

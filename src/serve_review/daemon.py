@@ -548,6 +548,7 @@ class ReviewQueue:
             "has_attention_flags": item.review.has_attention_flags,
             "is_force_push": push.is_force_push,
             "status": item.status,
+            "workspace_identity": self.store.identity(workspace) if workspace else None,
             "workspace": item.id in self._workspace_ids,
             "decision": self.workspace_review(workspace)["decision"]
             if workspace
@@ -716,7 +717,10 @@ class DaemonServer:
             )
         waiter_token = None
         if source:
-            review_id, cached, waiter_token = self.queue.submit_workspace(source, review)
+            try:
+                review_id, cached, waiter_token = self.queue.submit_workspace(source, review)
+            except WorkspaceConflict as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
         else:
             review_id, cached = self.queue.submit(review, diff_hash)
             if cached is None and _is_loopback(request.client.host if request.client else None):
@@ -861,6 +865,7 @@ class DaemonServer:
                 review,
                 source_revision=before["current"],
                 expected_revision=workspace["revision"],
+                expected_source=workspace["source"],
             )
         except (WorkspaceConflict, OSError, subprocess.SubprocessError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)

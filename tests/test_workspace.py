@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
@@ -23,6 +24,7 @@ from serve_review.workspace import (
 
 @pytest.fixture
 def source(tmp_path):
+    subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
     return {
         "repo_path": str(tmp_path),
         "base": "main",
@@ -77,6 +79,10 @@ def test_persist_and_reopen_without_implicit_refresh(tmp_path, source, revisions
     assert other.open({**source, "head": "another"}, sample_review)["id"] != state["id"]
     assert other.open({**source, "base": "other"}, sample_review)["id"] != state["id"]
 
+    (tmp_path / "different").mkdir()
+    subprocess.run(
+        ["git", "-C", str(tmp_path / "different"), "init"], check=True, capture_output=True
+    )
     assert (
         other.open({**source, "repo_path": str(tmp_path / "different")}, sample_review)["id"]
         != state["id"]
@@ -605,6 +611,243 @@ def test_branch_ref_spellings_share_workspace(tmp_path, sample_review):
     state = store.open(source, sample_review)
     assert state["source"]["head"] == "refs/heads/feature"
     assert store.open({**source, "head": "refs/heads/feature"}, sample_review)["id"] == state["id"]
+
+
+@pytest.fixture
+def linked_repositories(tmp_path, sample_review):
+    repo = tmp_path / "repo"
+    linked = tmp_path / "linked"
+    clone = tmp_path / "clone"
+    repo.mkdir()
+
+    def git(path, *args):
+        return subprocess.run(
+            ["git", "-C", str(path), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git(repo, "init", "-b", "main")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "base",
+    )
+    git(repo, "branch", "other-base")
+    git(repo, "switch", "-c", "feature")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "feature",
+    )
+    sample_review.push_info = replace(
+        sample_review.push_info, local_sha=git(repo, "rev-parse", "HEAD")
+    )
+    git(repo, "switch", "main")
+    git(repo, "worktree", "add", "--detach", str(linked), "feature")
+    git(tmp_path, "clone", str(repo), str(clone))
+    git(clone, "branch", "feature", "origin/feature")
+    return repo, linked, clone
+
+
+def test_linked_worktrees_share_workspace_but_clone_and_base_do_not(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, linked, clone = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+    first = store.open(source, sample_review)
+    draft = {**first["draft"], "overall": "keep this draft"}
+    store.save(first["id"], draft, first["revision"])
+    second = store.open({**source, "repo_path": str(linked)}, sample_review)
+    assert second["id"] == first["id"]
+    assert second["draft"] == draft
+    assert second["source"]["repo_path"] == str(linked)
+    assert store.open({**source, "repo_path": str(clone)}, sample_review)["id"] != first["id"]
+    assert store.open({**source, "base": "other-base"}, sample_review)["id"] != first["id"]
+
+
+@pytest.mark.parametrize("ref", ["HEAD", "feature~1", "refs/worktree/local"])
+def test_checkout_local_refs_do_not_share_workspace(
+    tmp_path, sample_review, linked_repositories, ref
+):
+    repo, linked, _ = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": ref}
+    first = store.open(source, sample_review)
+    second = store.open({**source, "repo_path": str(linked)}, sample_review)
+    assert first["id"] != second["id"]
+
+
+def test_refresh_rejects_source_changed_by_linked_worktree(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, linked, _ = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+    original = store.open(source, sample_review)
+    reopened = store.open({**source, "repo_path": str(linked)}, sample_review)
+    assert reopened["id"] == original["id"]
+    with pytest.raises(WorkspaceConflict):
+        store.refresh(
+            original["id"],
+            sample_review,
+            expected_revision=original["revision"],
+            expected_source=original["source"],
+        )
+    assert store.load(original["id"]) == reopened
+
+
+def test_linked_worktree_concurrent_open_and_waiter_leases(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, linked, _ = linked_repositories
+    first = WorkspaceStore(tmp_path / "store")
+    second = WorkspaceStore(tmp_path / "store")
+    sources = [
+        {"repo_path": str(path), "base": "main", "head": "feature"} for path in (repo, linked)
+    ]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(store.open_waiting, source, sample_review)
+            for store, source in zip((first, second), sources, strict=True)
+        ]
+        opened = [future.result() for future in futures]
+    try:
+        assert opened[0][0]["id"] == opened[1][0]["id"]
+        with pytest.raises(WorkspaceInUse):
+            first.delete(opened[0][0]["id"])
+        first.release_waiter(opened[0][1])
+        opened[0] = (opened[0][0], None)
+        with pytest.raises(WorkspaceInUse):
+            second.delete(opened[1][0]["id"])
+    finally:
+        for _, fd in opened:
+            if fd is not None:
+                first.release_waiter(fd)
+
+
+def test_unresolved_legacy_workspace_cleanup_respects_grace(
+    tmp_path, source, revisions, sample_review, monkeypatch
+):
+    now = [1000.0]
+    monkeypatch.setattr("serve_review.workspace.time.time", lambda: now[0])
+    store = WorkspaceStore(tmp_path / "store")
+    state = store.open(source, sample_review)
+    state["source"]["repo_path"] = str(tmp_path / "missing")
+    state.pop("git_common_dir", None)
+    store._write(state)
+    revisions.update(available=False, current=None, error="unavailable")
+    assert store.cleanup(grace_seconds=10) == []
+    now[0] += 9
+    assert store.cleanup(grace_seconds=10) == []
+    now[0] += 1
+    assert store.cleanup(grace_seconds=10) == [state["id"]]
+    assert store.load(state["id"]) is None
+
+
+def test_missing_legacy_worktree_resolves_relative_gitdir(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, _, _ = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+    current = store.open(source, sample_review)
+    missing = tmp_path / "missing-checkout"
+    gitdir = next((repo / ".git" / "worktrees").glob("*/gitdir"))
+    gitdir.write_text(os.path.relpath(missing / ".git", gitdir.parent) + "\n")
+    legacy = copy.deepcopy(current)
+    legacy["source"]["repo_path"] = str(missing)
+    legacy["id"] = _digest([str(missing), "refs/heads/main", "refs/heads/feature"])
+    legacy.pop("git_common_dir", None)
+    legacy["draft"]["overall"] = "missing checkout draft"
+    store._write(legacy)
+
+    assert store.open(source, sample_review)["id"] == current["id"]
+    restored = store.load(legacy["id"])
+    assert restored["git_common_dir"] == current["git_common_dir"]
+    assert restored["draft"] == legacy["draft"]
+    assert store.identity(restored) == store.identity(current)
+
+
+def test_linked_worktree_reuses_single_legacy_record(tmp_path, sample_review, linked_repositories):
+    repo, linked, _ = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+    state = store.open(source, sample_review)
+    store.delete(state["id"])
+    state["id"] = _digest([str(repo), "refs/heads/main", "refs/heads/feature"])
+    state["draft"]["overall"] = "legacy draft"
+    store._write(state)
+    reopened, fd = store.open_waiting({**source, "repo_path": str(linked)}, sample_review)
+    try:
+        assert reopened["id"] == state["id"]
+        assert reopened["draft"] == state["draft"]
+        with pytest.raises(WorkspaceInUse):
+            store.delete(state["id"])
+    finally:
+        store.release_waiter(fd)
+
+
+def test_linked_worktree_legacy_divergent_records_and_waiters_are_preserved(
+    tmp_path, sample_review, linked_repositories, monkeypatch
+):
+    repo, linked, _ = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+    template = store.open(source, sample_review)
+    store.delete(template["id"])
+    legacy = []
+    for path, text in ((repo, "first draft"), (linked, "second draft")):
+        state = copy.deepcopy(template)
+        state["source"]["repo_path"] = str(path)
+        state["id"] = _digest([str(path), "refs/heads/main", "refs/heads/feature"])
+        state["draft"]["overall"] = text
+        store._write(state)
+        decided = store.set_decision(
+            state["id"], ReviewDecision(Decision.DENY, overall_comment=text), state["revision"]
+        )
+        legacy.append(decided)
+    with store._locked():
+        fd = store._lease(legacy[1]["id"], exclusive=False)
+    try:
+        reopened = store.open(source, sample_review)
+        assert reopened["id"] == legacy[1]["id"]
+        with store._locked():
+            other_fd = store._lease(legacy[0]["id"], exclusive=False)
+        try:
+            with pytest.raises(WorkspaceConflict):
+                store.open_waiting({**source, "repo_path": str(linked)}, sample_review)
+        finally:
+            store.release_waiter(other_fd)
+        for state in legacy:
+            preserved = store.load(state["id"])
+            assert preserved["draft"] == state["draft"]
+            assert preserved["decision"] == state["decision"]
+        with pytest.raises(WorkspaceInUse):
+            store.delete(legacy[1]["id"])
+    finally:
+        store.release_waiter(fd)
+    monkeypatch.setattr(
+        "serve_review.workspace.source_status",
+        lambda _: {"available": False, "current": None, "error": "unavailable"},
+    )
+    store.cleanup(grace_seconds=0)
+    assert store.cleanup(grace_seconds=0) == []
+    for state in legacy:
+        preserved = store.load(state["id"])
+        assert preserved["draft"] == state["draft"]
+        assert preserved["decision"] == state["decision"]
 
 
 def test_inline_description_and_mode_are_preserved(tmp_path, source, revisions, sample_review):

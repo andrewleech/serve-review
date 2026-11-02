@@ -70,19 +70,26 @@ class TestReviewEndpoint:
         sample_review: ReviewRequest,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        source = {**server._workspace["source"], "mode": "manual", "description": "updated"}
+        original = server._workspace["source"].copy()
+        source = {**original, "mode": "manual", "description": "updated"}
         server._store.open(source, sample_review)
-        captured = {}
+        captured = []
 
         def build_review(source, review, revision):
-            captured.update(source)
+            captured.append(source.copy())
             return review
 
         monkeypatch.setattr("serve_review.daemon.build_workspace_review", build_review)
         response = await client.post("/api/refresh")
         assert response.status_code == 200
-        assert captured["description"] == "updated"
-        assert captured["mode"] == "manual"
+        assert captured[-1] == original
+
+        server._release_waiter()
+        server._store.open(source, sample_review)
+        response = await client.post("/api/refresh")
+        assert response.status_code == 200
+        assert captured[-1]["description"] == "updated"
+        assert captured[-1]["mode"] == "manual"
 
     async def test_refresh_allows_new_decision_after_snapshot_changes(
         self,

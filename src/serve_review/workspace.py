@@ -93,14 +93,54 @@ def _canonical_ref(repo: str, ref: str) -> str:
     return result if result.startswith("refs/") else ref
 
 
-def _workspace_source(source: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _common_dir(repo: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--git-common-dir"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        if len(result) != 1 or not result[0]:
+            raise WorkspaceConflict("Git returned an invalid common directory")
+        return str((Path(repo) / result[0]).resolve())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise WorkspaceConflict(f"Cannot resolve Git common directory for {repo}: {exc}") from exc
+
+
+def _identity(source: dict[str, Any], common: str) -> str:
+    def shared(ref: str) -> bool:
+        if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref):
+            return True
+        return ref.startswith("refs/") and not ref.startswith(
+            ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
+        )
+
+    scope = common if shared(source["base"]) and shared(source["head"]) else source["repo_path"]
+    return _digest([scope, source.get("base_identity") or source["base"], source["head"]])
+
+
+def _missing_worktree_common(repo: str, commons: set[str]) -> str | None:
+    """Find a missing linked checkout from Git's retained worktree metadata."""
+    matches = set()
+    for common in commons:
+        for gitdir in (Path(common) / "worktrees").glob("*/gitdir"):
+            try:
+                target = Path(gitdir.read_text(encoding="utf-8").strip())
+                checkout = (gitdir.parent / target).parent.resolve()
+                if str(checkout) == repo:
+                    matches.add(common)
+            except (OSError, UnicodeError):
+                continue
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def _workspace_source(source: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
     source = _source(source)
     for name in ("base", "head"):
         source[name] = _canonical_ref(source["repo_path"], source[name])
-    workspace_id = _digest(
-        [source["repo_path"], source["base_identity"] or source["base"], source["head"]]
-    )
-    return source, workspace_id
+    common = _common_dir(source["repo_path"])
+    return source, common, _identity(source, common)
 
 
 def source_status(source: dict[str, Any]) -> dict[str, Any]:
@@ -294,17 +334,11 @@ class WorkspaceStore:
         review: ReviewRequest,
         source_revision: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], int]:
-        source, workspace_id = _workspace_source(source)
+        source, common, identity = _workspace_source(source)
         with self._locked():
-            fd = self._lease(workspace_id, exclusive=False)
-        try:
-            state = self.open(source, review, source_revision)
-            if state["id"] != workspace_id:
-                raise WorkspaceConflict("Workspace source changed while opening")
+            state = self._open_locked(source, common, identity, review, source_revision)
+            fd = self._lease(state["id"], exclusive=False)
             return state, fd
-        except BaseException:
-            os.close(fd)
-            raise
 
     def _load(self, workspace_id: str) -> dict[str, Any] | None:
         try:
@@ -349,19 +383,44 @@ class WorkspaceStore:
                 os.close(fd)
             return True
 
-    def list(self) -> list[dict[str, Any]]:
-        with self._locked():
-            states = []
-            for path in self.root.glob("*.json"):
-                if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+    def _list_locked(self) -> list[dict[str, Any]]:
+        states = []
+        for path in self.root.glob("*.json"):
+            if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+                continue
+            try:
+                state = self._load(path.stem)
+                if state is not None:
+                    states.append(state)
+            except (OSError, ValueError):
+                continue
+        commons = {state["git_common_dir"] for state in states if state.get("git_common_dir")}
+        for state in states:
+            if not state.get("git_common_dir"):
+                if not Path(state["source"]["repo_path"]).is_dir():
                     continue
                 try:
-                    state = self._load(path.stem)
-                    if state is not None:
-                        states.append(state)
-                except (OSError, ValueError):
+                    common = _common_dir(state["source"]["repo_path"])
+                except WorkspaceConflict:
                     continue
-            return states
+                state["git_common_dir"] = common
+                commons.add(common)
+                self._write(state)
+        for state in states:
+            if not state.get("git_common_dir"):
+                found_common = _missing_worktree_common(state["source"]["repo_path"], commons)
+                if found_common:
+                    state["git_common_dir"] = found_common
+                    self._write(state)
+        return states
+
+    def list(self) -> list[dict[str, Any]]:
+        with self._locked():
+            return self._list_locked()
+
+    def identity(self, state: dict[str, Any]) -> str | None:
+        common = state.get("git_common_dir")
+        return _identity(state["source"], common) if common else None
 
     @staticmethod
     def _snapshot(
@@ -385,40 +444,76 @@ class WorkspaceStore:
         review: ReviewRequest,
         source_revision: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        source, workspace_id = _workspace_source(source)
+        source, common, identity = _workspace_source(source)
         with self._locked():
-            state = self._load(workspace_id)
-            if state is not None:
-                if (
-                    source["mode"] == "manual"
-                    and source["description_path"] is None
-                    and source["description"] is None
-                ):
-                    source["description_path"] = state["source"].get("description_path")
-                    source["description"] = state["source"].get("description")
-                if state["source"] != source:
-                    state["source"] = source
+            return self._open_locked(source, common, identity, review, source_revision)
+
+    def _open_locked(
+        self,
+        source: dict[str, Any],
+        common: str,
+        identity: str,
+        review: ReviewRequest,
+        source_revision: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        states = self._list_locked()
+        # A missing legacy checkout can still be identified from the incoming
+        # repository's retained worktree metadata.
+        for state in states:
+            if not state.get("git_common_dir"):
+                resolved = _missing_worktree_common(state["source"]["repo_path"], {common})
+                if resolved:
+                    state["git_common_dir"] = resolved
                     self._write(state)
-                return state
-            snapshot = self._snapshot(source, review, source_revision)
-            data = review.to_dict()
-            generation = uuid.uuid4().hex
-            state = {
-                "id": workspace_id,
-                "source": source,
-                "generation": generation,
-                "revision": _digest([data, snapshot, generation]),
-                "source_revision": snapshot,
-                "review": data,
-                "draft": {"comments": [], "overall": "", "descriptionComment": "", "ticks": {}},
-                "draft_version": 0,
-                "decision": None,
-                "decision_revision": None,
-                "updated_at": time.time(),
-                "unavailable_since": None,
-            }
-            self._write(state)
+        matches = [state for state in states if self.identity(state) == identity]
+        active = []
+        for state in matches:
+            try:
+                fd = self._lease(state["id"], exclusive=True)
+            except WorkspaceInUse:
+                active.append(state)
+            else:
+                os.close(fd)
+        if len(active) > 1:
+            raise WorkspaceConflict("Multiple matching workspaces have active waiters")
+        if matches:
+            same_checkout = [
+                state for state in matches if state["source"]["repo_path"] == source["repo_path"]
+            ]
+            state = (
+                active[0] if active else min(same_checkout or matches, key=lambda item: item["id"])
+            )
+            if (
+                source["mode"] == "manual"
+                and source["description_path"] is None
+                and source["description"] is None
+            ):
+                source["description_path"] = state["source"].get("description_path")
+                source["description"] = state["source"].get("description")
+            if not active and state["source"] != source:
+                state["source"] = source
+                self._write(state)
             return state
+        snapshot = self._snapshot(source, review, source_revision)
+        data = review.to_dict()
+        generation = uuid.uuid4().hex
+        state = {
+            "id": identity,
+            "git_common_dir": common,
+            "source": source,
+            "generation": generation,
+            "revision": _digest([data, snapshot, generation]),
+            "source_revision": snapshot,
+            "review": data,
+            "draft": {"comments": [], "overall": "", "descriptionComment": "", "ticks": {}},
+            "draft_version": 0,
+            "decision": None,
+            "decision_revision": None,
+            "updated_at": time.time(),
+            "unavailable_since": None,
+        }
+        self._write(state)
+        return state
 
     @staticmethod
     def _validate_draft(draft: dict[str, Any]) -> None:
@@ -507,11 +602,14 @@ class WorkspaceStore:
         review: ReviewRequest,
         source_revision: dict[str, Any] | None = None,
         expected_revision: str | None = None,
+        expected_source: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._locked():
             state = self._require(self._load(workspace_id))
             if expected_revision is not None and state["revision"] != expected_revision:
                 raise WorkspaceConflict("Workspace snapshot changed")
+            if expected_source is not None and state["source"] != expected_source:
+                raise WorkspaceConflict("Workspace source changed")
             snapshot = self._snapshot(state["source"], review, source_revision)
             data = review.to_dict()
             changed = data != state["review"] or snapshot != state["source_revision"]
@@ -571,10 +669,16 @@ class WorkspaceStore:
     def cleanup(
         self, grace_seconds: float = 30 * 24 * 60 * 60, protected_ids: set[str] | None = None
     ) -> builtins.list[str]:
-        """Remove sources unavailable continuously for the grace period."""
+        """Remove unambiguous sources unavailable continuously for the grace period."""
         removed: builtins.list[str] = []
         now = time.time()
         with self._locked():
+            states = self._list_locked()
+            counts: dict[str, int] = defaultdict(int)
+            for state in states:
+                identity = self.identity(state)
+                if identity:
+                    counts[identity] += 1
             for path in self.root.glob("*.json"):
                 if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
                     continue
@@ -591,6 +695,9 @@ class WorkspaceStore:
                         state["unavailable_since"] = now
                         self._write(state)
                     elif not available and since is not None and now - since >= grace_seconds:
+                        identity = self.identity(state)
+                        if identity and counts[identity] > 1:
+                            continue
                         fd = self._lease(path.stem, exclusive=True)
                         try:
                             path.unlink()
