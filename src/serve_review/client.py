@@ -213,7 +213,7 @@ def ensure_daemon(host: str, port: int) -> None:
 
 
 def submit_review(
-    port: int, review: ReviewRequest, diff_hash: str
+    port: int, review: ReviewRequest, diff_hash: str, source: dict[str, Any] | None = None
 ) -> tuple[str, ReviewDecision | None, str | None]:
     """POST a review to the daemon's queue.
 
@@ -224,7 +224,9 @@ def submit_review(
     ``wait_for_decision``.
     """
     url = _get_daemon_url(port, "/api/queue")
-    payload = json.dumps({"review": review.to_dict(), "diff_hash": diff_hash}).encode("utf-8")
+    payload = json.dumps(
+        {"review": review.to_dict(), "diff_hash": diff_hash, "source": source}
+    ).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -247,6 +249,8 @@ def submit_review(
         raise DaemonError(f"daemon returned invalid JSON: {exc}") from exc
 
     review_id = data["review_id"]
+    if data.get("waiter_token"):
+        review_id = f"{review_id}:{data['waiter_token']}"
     if data.get("cached"):
         decision = ReviewDecision.from_dict(data["decision"])
         cached_at = data.get("cached_at")
@@ -270,7 +274,9 @@ def wait_for_decision(port: int, review_id: str) -> ReviewDecision:
     stream emits an error event, closes without a decision, or fails at the
     transport level (including read timeout).
     """
-    url = _get_daemon_url(port, f"/api/queue/{review_id}/decision")
+    review_id, separator, token = review_id.partition(":")
+    suffix = f"?waiter={token}" if separator else ""
+    url = _get_daemon_url(port, f"/api/queue/{review_id}/decision{suffix}")
     req = urllib.request.Request(url)
 
     try:

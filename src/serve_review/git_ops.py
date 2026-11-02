@@ -492,6 +492,9 @@ def build_review_request(push_info: PushInfo) -> ReviewRequest:
         commits=commits,
         files=files,
         has_attention_flags=has_flags,
+        diff_base=(
+            run_git("hash-object", "-t", "tree", "/dev/null") if base_sha == "0" * 40 else base_sha
+        ),
     )
 
 
@@ -566,4 +569,5 @@ def build_review_from_refs(base: str, head: str) -> ReviewRequest:
         commits=commits,
         files=files,
         has_attention_flags=has_flags,
+        diff_base=base_sha,
     )

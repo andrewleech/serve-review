@@ -87,57 +87,57 @@ body {
     50% { opacity: 1; }
 }
 
-/* --- Submitted overlay --- */
+/* --- Workspace notices --- */
 
-#submitted-overlay {
+#workspace-notices {
     position: fixed;
-    inset: 0;
-    z-index: 100;
-    background: var(--bg-root);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    animation: fadeIn 0.3s ease;
+    right: 16px;
+    bottom: calc(var(--action-bar-h) + 16px);
+    z-index: 50;
+    display: grid;
+    gap: 8px;
+    max-width: min(440px, calc(100vw - 32px));
 }
 
-@keyframes fadeIn {
-    from { opacity: 0; }
-    to { opacity: 1; }
-}
-
-.submitted-icon {
-    width: 64px;
-    height: 64px;
-    border-radius: 50%;
+.workspace-notice {
     display: flex;
     align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--amber-border);
+    border-radius: var(--radius);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.workspace-notice button, .refresh-button, .outdated-action {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    padding: 4px 8px;
+    font: inherit;
+    cursor: pointer;
+}
+
+.workspace-notice button:focus-visible, .refresh-button:focus-visible,
+.outdated-action:focus-visible, .hunk-check input:focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
+}
+
+.hunk-check {
+    display: inline-flex;
+    align-items: center;
     justify-content: center;
-    font-size: 28px;
+    width: 36px;
+    margin-right: 8px;
 }
 
-.submitted-icon.approved {
-    background: var(--green-dim);
-    color: var(--green-bright);
-    border: 2px solid var(--green);
-}
+.hunk-check input { accent-color: var(--green-bright); cursor: pointer; }
+#hunk-progress { color: var(--text-secondary); white-space: nowrap; }
+.outdated-action { margin: 4px; font-size: var(--font-size-xs); }
 
-.submitted-icon.denied {
-    background: var(--red-dim);
-    color: var(--red-bright);
-    border: 2px solid var(--red);
-}
-
-.submitted-title {
-    font-size: var(--font-size-xl);
-    font-weight: 600;
-}
-
-.submitted-subtitle {
-    color: var(--text-secondary);
-    font-size: var(--font-size-sm);
-}
 
 /* --- Header --- */
 
@@ -1101,6 +1101,14 @@ mark.attention-flag {
     white-space: nowrap;
     transition: filter 0.15s;
 }
+@media (max-width: 600px) {
+    :root { --action-bar-h: 112px; }
+    #action-bar { flex-wrap: wrap; gap: 4px 10px; }
+    #action-bar button { padding: 6px 12px; min-height: 38px; }
+    #hunk-progress { font-size: var(--font-size-xs); }
+    .decision-actions { flex-basis: 100%; justify-content: center; }
+}
+
 
 #action-bar button:active {
     filter: brightness(1.3);
@@ -1260,11 +1268,19 @@ mark.attention-flag {
     z-index: 30;
 }
 
+.review-tab-group {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    background: var(--bg-surface);
+    border-right: 1px solid var(--border);
+}
+
 .review-tab {
     padding: 10px 16px;
     background: var(--bg-surface);
     border: none;
-    border-right: 1px solid var(--border);
+    border-right: none;
     border-bottom: 2px solid transparent;
     color: var(--text-secondary);
     font-family: var(--font-mono);
@@ -1285,13 +1301,6 @@ mark.attention-flag {
     color: var(--text-primary);
 }
 
-/* The 3s fade matches the daemon's _schedule_reap delay (also 3s). If
-   either changes, update the other; otherwise the tab will pop instead
-   of fading. See ReviewQueue._schedule_reap in src/serve_review/daemon.py. */
-.review-tab.decided {
-    opacity: 0.8;
-    animation: tabFade 3s ease-out forwards;
-}
 
 .review-tab.decided-approve {
     border-bottom-color: var(--green);
@@ -1328,11 +1337,19 @@ mark.attention-flag {
     color: var(--text-primary);
 }
 
-@keyframes tabFade {
-    0%   { opacity: 0.8; }
-    66%  { opacity: 0.8; }
-    100% { opacity: 0; }
+.remove-workspace {
+    color: var(--text-secondary);
 }
+
+.review-tab-group .remove-workspace {
+    margin: 0;
+    padding: 0;
+    width: 32px;
+    min-height: 36px;
+    opacity: 0.7;
+    font-size: 18px;
+}
+
 
 /* --- Context expansion --- */
 

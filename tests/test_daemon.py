@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import json
 import socket
+import subprocess
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,13 +20,14 @@ if TYPE_CHECKING:
 from httpx import ASGITransport, AsyncClient
 
 from serve_review import cache
-from serve_review.daemon import DaemonServer
+from serve_review.daemon import DaemonServer, build_workspace_review, workspace_commit_diff
 from serve_review.models import (
     Decision,
     ReviewDecision,
     ReviewRequest,
     compute_diff_hash,
 )
+from serve_review.workspace import WorkspaceStore
 
 
 @pytest.fixture(autouse=True)
@@ -123,6 +126,49 @@ async def _http_submit(base_url: str, review: ReviewRequest) -> dict:
         return {"status": resp.status_code, "body": resp.json()}
 
 
+@pytest.mark.parametrize("mode", ["refs", "hook"])
+def test_collectors_ignore_repository_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_review: ReviewRequest, mode: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    git("-c", "init.defaultBranch=main", "init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("config", "commit.gpgsign", "false")
+    git("commit", "--allow-empty", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    (repo / "change.txt").write_text("reviewed change\n")
+    git("add", "change.txt")
+    git("commit", "-q", "-m", "change")
+    head = git("rev-parse", "HEAD")
+
+    marker = tmp_path / "executed"
+    payload = f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\n"
+    package = repo / "serve_review"
+    package.mkdir()
+    (package / "__init__.py").write_text(payload)
+    (repo / "sitecustomize.py").write_text(payload)
+    monkeypatch.setenv("PYTHONPATH", str(repo))
+
+    source = {"repo_path": str(repo), "mode": mode}
+    revision = {"base": base, "head": head, "description": None}
+    review = build_workspace_review(source, sample_review, revision)
+    commit_diff = workspace_commit_diff(str(repo), head)
+
+    assert review.push_info.local_sha == head
+    assert review.push_info.repo_path == str(repo)
+    assert [file.new_path for file in review.files] == ["change.txt"]
+    assert [file["new_path"] for file in commit_diff] == ["change.txt"]
+    assert not marker.exists()
+
+
 class TestSubmit:
     async def test_fresh_submit_returns_201(
         self, client: AsyncClient, sample_review: ReviewRequest
@@ -214,6 +260,7 @@ class TestDecide:
         client: AsyncClient,
         sample_review: ReviewRequest,
     ) -> None:
+        sample_review.diff_base = "d" * 40
         submit = await _submit(client, sample_review)
         review_id = submit["body"]["review_id"]
 
@@ -221,6 +268,7 @@ class TestDecide:
             f"/api/queue/{review_id}/approve",
             json={
                 "overall_comment": "ship it",
+                "reviewed_hunks": ["0:0", "999:0"],
                 "comments": [{"body": "Rename this", "file": "src/main.py", "line": 8}],
             },
         )
@@ -233,6 +281,14 @@ class TestDecide:
         assert cached.decision.overall_comment == "ship it"
         assert cached.decision.comments[0].body == "Rename this"
         assert cached.decision.comments[0].file == "src/main.py"
+        assert cached.decision.reviewed_hunks == ["0:0"]
+        assert cached.decision.hunks[0]["key"] == "0:0"
+        assert cached.decision.hunks[0]["reviewed"] is True
+        assert cached.decision.hunks[0]["new_path"] == sample_review.files[0].new_path
+        assert cached.decision.snapshot["head"] == sample_review.push_info.local_sha
+        assert cached.decision.snapshot["diff_base"] == sample_review.diff_base
+        replay = await _submit(client, sample_review)
+        assert replay["body"]["decision"] == cached.decision.to_dict()
         assert cached.branch == "feature"
         assert cached.remote == "origin"
 
@@ -666,3 +722,1370 @@ class TestCancel:
         daemon.queue.cancel(review_id)
         with pytest.raises(RuntimeError):
             await asyncio.wait_for(wait_task, timeout=1.0)
+
+
+class TestWorkspaceEndpoints:
+    @pytest.fixture
+    def source_state(
+        self, monkeypatch: pytest.MonkeyPatch, sample_review: ReviewRequest, tmp_path: Path
+    ) -> tuple[dict, dict]:
+        current = {
+            "base": "b" * 40,
+            "head": sample_review.push_info.local_sha,
+            "description": None,
+        }
+        source = {"repo_path": str(tmp_path), "base": "main", "head": "feature"}
+
+        def status(_source: dict) -> dict:
+            return {"available": True, "current": dict(current), "error": None}
+
+        monkeypatch.setattr("serve_review.workspace.source_status", status)
+        monkeypatch.setattr("serve_review.daemon.source_status", status)
+        return source, current
+
+    async def open_workspace(
+        self, client: AsyncClient, review: ReviewRequest, source: dict
+    ) -> tuple[str, dict]:
+        response = await client.post(
+            "/api/queue", json={"review": review.to_dict(), "source": source}
+        )
+        assert response.status_code == 201
+        review_id = response.json()["review_id"]
+        response = await client.get(f"/api/queue/{review_id}")
+        assert response.status_code == 200
+        return review_id, response.json()
+
+    @pytest.mark.parametrize("transition", ["decision", "refresh", "submit"])
+    async def test_orphaned_workspace_keeps_waiting_clients(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+        transition: str,
+    ) -> None:
+        source, _ = source_state
+        review_id, review = await self.open_workspace(client, sample_review, source)
+        waiting = asyncio.create_task(daemon.queue.wait_for_decision(review_id))
+        await asyncio.sleep(0)
+        daemon.queue.mark_client_disconnected(review_id)
+        url = f"/api/queue/{review_id}"
+        if transition == "refresh":
+            events = daemon.queue.subscribe_browser()
+            monkeypatch.setattr(
+                "serve_review.daemon.build_workspace_review", lambda *_: sample_review
+            )
+            response = await client.post(f"{url}/refresh")
+            assert response.status_code == 200
+            event = events.get_nowait()
+            assert event["event"] == "review_updated"
+            assert event["id"] == review_id
+            assert event["summary"]["status"] == "pending"
+            review = response.json()
+        elif transition == "submit":
+            response = await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+            )
+            assert response.status_code == 201
+            assert response.json()["review_id"] == review_id
+        response = await client.post(
+            f"{url}/approve",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert response.status_code == 200
+        assert (await asyncio.wait_for(waiting, 1)).decision == Decision.APPROVE
+
+    async def test_old_waiter_receives_decision_after_workspace_reopened(
+        self, daemon: DaemonServer, sample_review: ReviewRequest, source_state: tuple[dict, dict]
+    ) -> None:
+        source, _ = source_state
+        review_id, _, _ = daemon.queue.submit_workspace(source, sample_review)
+        waiting = asyncio.create_task(daemon.queue.wait_for_decision(review_id))
+        await asyncio.sleep(0)
+        assert daemon.queue.decide(review_id, ReviewDecision(decision=Decision.APPROVE))
+        daemon.queue.submit_workspace(source, sample_review)
+        assert (await asyncio.wait_for(waiting, 1)).decision == Decision.APPROVE
+        next_waiter = asyncio.create_task(daemon.queue.wait_for_decision(review_id))
+        await asyncio.sleep(0)
+        assert not next_waiter.done()
+        assert daemon.queue.decide(review_id, ReviewDecision(decision=Decision.DENY))
+        assert (await asyncio.wait_for(next_waiter, 1)).decision == Decision.DENY
+
+    async def test_reconcile_preserves_server_draft_and_conditional_save_rejects_races(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source, current = source_state
+        review_id, original = await self.open_workspace(client, sample_review, source)
+        url = f"/api/queue/{review_id}"
+        local = {
+            **original["draft"],
+            "overall": "local notes",
+            "comments": [{"body": "description note", "section": "pr_description"}],
+            "ticks": {"0:0": True},
+        }
+        updated = ReviewRequest.from_dict(sample_review.to_dict())
+        updated.pr_description = "updated description"
+        updated.files.clear()
+        current["description"] = "changed"
+        monkeypatch.setattr("serve_review.daemon.build_workspace_review", lambda *_: updated)
+        refreshed = await client.post(f"{url}/refresh")
+        assert refreshed.status_code == 200
+        snapshot = refreshed.json()["snapshot_id"]
+        response = await client.post(
+            f"{url}/reconcile",
+            json={"snapshot_id": snapshot, "review": original, "draft": local},
+        )
+        assert response.status_code == 200
+        merged = response.json()
+        assert merged["draft"] == original["draft"]
+        assert merged["reconciled_draft"]["overall"] == "local notes"
+        assert merged["reconciled_draft"]["comments"][0]["outdated"] is True
+        assert merged["reconciled_draft"]["ticks"] == {}
+        assert (await client.get(url)).json()["draft"] == original["draft"]
+        stale = await client.post(
+            f"{url}/reconcile",
+            json={"snapshot_id": original["snapshot_id"], "review": original, "draft": local},
+        )
+        assert stale.status_code == 409
+        remote = {**merged["draft"], "overall": "remote notes"}
+        assert (
+            await client.post(
+                f"{url}/draft",
+                json={
+                    **remote,
+                    "snapshot_id": snapshot,
+                    "expected_draft": merged["draft"],
+                    "expected_draft_version": merged["draft_version"],
+                },
+            )
+        ).status_code == 200
+        conflict = await client.post(
+            f"{url}/draft",
+            json={
+                **merged["reconciled_draft"],
+                "snapshot_id": snapshot,
+                "expected_draft": merged["draft"],
+                "expected_draft_version": merged["draft_version"],
+            },
+        )
+        assert conflict.status_code == 409
+        assert conflict.json() == {
+            "error": "draft_conflict",
+            "draft": remote,
+            "draft_version": merged["draft_version"] + 1,
+        }
+        assert (await client.get(url)).json()["draft"] == remote
+        saved = await client.post(
+            f"{url}/draft",
+            json={
+                **merged["reconciled_draft"],
+                "snapshot_id": snapshot,
+                "expected_draft": remote,
+                "expected_draft_version": merged["draft_version"] + 1,
+            },
+        )
+        assert saved.status_code == 200
+        assert (await client.get(url)).json()["draft"] == merged["reconciled_draft"]
+
+    async def test_mapped_loopback_can_submit_workspace(
+        self, daemon: DaemonServer, sample_review: ReviewRequest, source_state: tuple[dict, dict]
+    ) -> None:
+        transport = ASGITransport(app=daemon.app, client=("::ffff:127.0.0.1", 12345))
+        async with AsyncClient(transport=transport, base_url="http://test") as local:
+            response = await local.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        assert response.status_code == 201
+        assert response.json()["waiter_token"]
+
+    async def test_draft_and_decision_require_expected_draft(
+        self, client: AsyncClient, sample_review: ReviewRequest, source_state: tuple[dict, dict]
+    ) -> None:
+        review_id, review = await self.open_workspace(client, sample_review, source_state[0])
+        url = f"/api/queue/{review_id}"
+        snapshot = review["snapshot_id"]
+        for action, body in (
+            ("draft", {**review["draft"], "snapshot_id": snapshot}),
+            ("approve", {"snapshot_id": snapshot}),
+            ("deny", {"snapshot_id": snapshot}),
+        ):
+            response = await client.post(f"{url}/{action}", json=body)
+            assert response.status_code == 400
+        for action in ("draft", "approve", "deny"):
+            body = {"snapshot_id": snapshot, "expected_draft": review["draft"]}
+            if action == "draft":
+                body.update(review["draft"])
+            response = await client.post(f"{url}/{action}", json=body)
+            assert response.status_code == 400
+        assert (await client.get(url)).json()["draft"] == review["draft"]
+        assert (await client.get(url)).json()["decision"] is None
+
+    async def test_draft_save_notifies_each_subscriber_only_on_success(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        review_id, review = await self.open_workspace(client, sample_review, source_state[0])
+        url = f"/api/queue/{review_id}/draft"
+        subscribers = [daemon.queue.subscribe_browser(), daemon.queue.subscribe_browser()]
+        original = review["draft"]
+        updated = {**original, "overall": "private notes"}
+        body = {
+            "snapshot_id": review["snapshot_id"],
+            "expected_draft": original,
+            "expected_draft_version": review["draft_version"],
+        }
+        response = await client.post(url, json={**updated, **body})
+        assert response.status_code == 200
+        for events in subscribers:
+            assert events.get_nowait() == {
+                "event": "draft_updated",
+                "id": review_id,
+                "snapshot_id": review["snapshot_id"],
+                "draft_version": review["draft_version"] + 1,
+            }
+            assert events.empty()
+
+        current_body = {
+            **body,
+            "expected_draft": updated,
+            "expected_draft_version": review["draft_version"] + 1,
+        }
+        response = await client.post(url, json={**updated, **current_body})
+        assert response.status_code == 200
+        for events in subscribers:
+            assert events.get_nowait() == {
+                "event": "draft_updated",
+                "id": review_id,
+                "snapshot_id": review["snapshot_id"],
+                "draft_version": review["draft_version"] + 2,
+            }
+            assert events.empty()
+
+        stale = await client.post(url, json={**updated, **body})
+        assert stale.status_code == 409
+        invalid = await client.post(
+            url,
+            json={
+                **updated,
+                **current_body,
+                "expected_draft_version": review["draft_version"] + 2,
+                "comments": {},
+            },
+        )
+        assert invalid.status_code == 400
+        for events in subscribers:
+            assert events.empty()
+
+    async def test_workspace_status_reports_draft_version_and_snapshot(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        review_id, review = await self.open_workspace(client, sample_review, source_state[0])
+        url = f"/api/queue/{review_id}"
+        store = daemon.queue.store
+        with store._locked():
+            state = store._load(review_id)
+            assert state is not None
+            state.pop("draft_version")
+            store._write(state)
+        status = (await client.get(f"{url}/status")).json()
+        assert status["snapshot_id"] == review["snapshot_id"]
+        assert status["draft_version"] == 0
+        response = await client.post(
+            f"{url}/draft",
+            json={
+                **review["draft"],
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": 0,
+            },
+        )
+        assert response.status_code == 200
+        status = (await client.get(f"{url}/status")).json()
+        assert status["snapshot_id"] == review["snapshot_id"]
+        assert status["draft_version"] == 1
+
+    @pytest.mark.parametrize("action", ["draft", "approve", "deny"])
+    async def test_draft_version_rejects_delayed_equal_draft(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        action: str,
+    ) -> None:
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        token = submission["waiter_token"]
+        url = f"/api/queue/{review_id}"
+        review = (await client.get(url)).json()
+        draft = review["draft"]
+        version = review["draft_version"]
+        body = {
+            "snapshot_id": review["snapshot_id"],
+            "expected_draft": draft,
+            "expected_draft_version": version,
+        }
+        saved = await client.post(f"{url}/draft", json={**draft, **body})
+        assert saved.status_code == 200
+        current = (await client.get(url)).json()
+        assert current["draft"] == draft
+        assert current["draft_version"] == version + 1
+        stale_body = {**draft, **body} if action == "draft" else body
+        stale = await client.post(f"{url}/{action}", json=stale_body)
+        assert stale.status_code == 409
+        assert stale.json() == {
+            "error": "draft_conflict",
+            "draft": draft,
+            "draft_version": version + 1,
+        }
+        current = (await client.get(url)).json()
+        assert current["draft"] == draft
+        assert current["draft_version"] == version + 1
+        assert current["decision"] is None
+        assert not daemon.queue._waiter_decisions[token].done()
+
+    @pytest.mark.parametrize("action", ["approve", "deny"])
+    async def test_stale_decision_cannot_overwrite_concurrent_draft(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        action: str,
+    ) -> None:
+        submission = await client.post(
+            "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+        )
+        review_id = submission.json()["review_id"]
+        token = submission.json()["waiter_token"]
+        url = f"/api/queue/{review_id}"
+        review = (await client.get(url)).json()
+        draft = {**review["draft"], "overall": "another reviewer"}
+        saved = await client.post(
+            f"{url}/draft",
+            json={
+                **draft,
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert saved.status_code == 200
+        response = await client.post(
+            f"{url}/{action}",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+                "overall_comment": "stale decision",
+            },
+        )
+        assert response.status_code == 409
+        assert response.json() == {
+            "error": "draft_conflict",
+            "draft": draft,
+            "draft_version": review["draft_version"] + 1,
+        }
+        current = (await client.get(url)).json()
+        assert current["draft"] == draft
+        assert current["decision"] is None
+        assert not daemon.queue._waiter_decisions[token].done()
+
+    async def test_manual_retry_hides_previous_decision(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        body = {"review": sample_review.to_dict(), "source": source_state[0]}
+        first = (await client.post("/api/queue", json=body)).json()
+        url = f"/api/queue/{first['review_id']}"
+        review = (await client.get(url)).json()
+        response = await client.post(
+            f"{url}/deny",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert response.status_code == 200
+        assert (await client.get(url)).json()["decision"]["decision"] == "deny"
+        second = (await client.post("/api/queue", json=body)).json()
+        assert second["review_id"] == first["review_id"]
+        assert not daemon.queue._waiter_decisions[second["waiter_token"]].done()
+        assert (await client.get(url)).json()["decision"] is None
+        summary = next(
+            item
+            for item in (await client.get("/api/queue")).json()
+            if item["id"] == first["review_id"]
+        )
+        assert summary["decision"] is None
+
+    @pytest.mark.parametrize("mode", ["manual", "hook"])
+    async def test_delete_rejects_active_waiter(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        mode: str,
+    ) -> None:
+        source = {**source_state[0], "mode": mode}
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        token = submission["waiter_token"]
+        events = daemon.queue.subscribe_browser()
+        response = await client.delete(f"/api/workspaces/{review_id}")
+        assert response.status_code == 409
+        assert daemon.queue.store.load(review_id) is not None
+        assert not daemon.queue._waiter_decisions[token].done()
+        assert events.empty()
+
+    async def test_delete_rejects_external_waiter_lease(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        source = source_state[0]
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        daemon.queue._expire_waiter(review_id, submission["waiter_token"])
+        other_store = WorkspaceStore(daemon.queue.store.root)
+        workspace, lease = other_store.open_waiting(source, sample_review)
+        assert workspace["id"] == review_id
+        events = daemon.queue.subscribe_browser()
+        try:
+            response = await client.delete(f"/api/workspaces/{review_id}")
+            assert response.status_code == 409
+            assert other_store.load(review_id) is not None
+            assert events.empty()
+        finally:
+            other_store.release_waiter(lease)
+        response = await client.delete(f"/api/workspaces/{review_id}")
+        assert response.status_code == 200
+        assert other_store.load(review_id) is None
+        assert events.get_nowait() == {"event": "review_removed", "id": review_id}
+
+    async def test_delete_reaps_workspace_removed_by_another_process(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        daemon.queue._expire_waiter(review_id, submission["waiter_token"])
+        other_store = WorkspaceStore(daemon.queue.store.root)
+        assert other_store.delete(review_id)
+        events = daemon.queue.subscribe_browser()
+
+        response = await client.delete(f"/api/workspaces/{review_id}")
+        assert response.status_code == 200
+        assert response.json() == {"status": "removed"}
+        assert daemon.queue.get_review(review_id) is None
+        assert review_id not in daemon.queue._workspace_ids
+        assert events.get_nowait() == {"event": "review_removed", "id": review_id}
+        assert events.empty()
+        assert (await client.delete(f"/api/workspaces/{review_id}")).status_code == 404
+
+    @pytest.mark.parametrize("suffix", ["", "/status"])
+    async def test_get_reaps_workspace_removed_by_another_process(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        suffix: str,
+    ) -> None:
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        daemon.queue._expire_waiter(review_id, submission["waiter_token"])
+        assert WorkspaceStore(daemon.queue.store.root).delete(review_id)
+        events = daemon.queue.subscribe_browser()
+
+        response = await client.get(f"/api/queue/{review_id}{suffix}")
+        assert response.status_code == 404
+        assert daemon.queue.get_review(review_id) is None
+        assert review_id not in daemon.queue._workspace_ids
+        assert events.get_nowait() == {"event": "review_removed", "id": review_id}
+
+    @pytest.mark.parametrize("suffix", ["", "/status"])
+    async def test_get_missing_workspace_preserves_external_waiter(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        suffix: str,
+    ) -> None:
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        daemon.queue._expire_waiter(review_id, submission["waiter_token"])
+        store = WorkspaceStore(daemon.queue.store.root)
+        _, lease = store.open_waiting(source_state[0], sample_review)
+        events = daemon.queue.subscribe_browser()
+        try:
+            store._path(review_id).unlink()
+            assert (await client.delete(f"/api/workspaces/{review_id}")).status_code == 409
+            assert (await client.get(f"/api/queue/{review_id}{suffix}")).status_code == 404
+            assert daemon.queue.get_review(review_id) is not None
+            assert events.empty()
+        finally:
+            store.release_waiter(lease)
+        assert (await client.get(f"/api/queue/{review_id}{suffix}")).status_code == 404
+        assert daemon.queue.get_review(review_id) is None
+        assert events.get_nowait() == {"event": "review_removed", "id": review_id}
+
+    @pytest.mark.parametrize("state", ["unavailable", "decided"])
+    async def test_delete_removes_inactive_workspace(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+        state: str,
+    ) -> None:
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        ).json()
+        review_id = submission["review_id"]
+        token = submission["waiter_token"]
+        url = f"/api/queue/{review_id}"
+        if state == "decided":
+            review = (await client.get(url)).json()
+            response = await client.post(
+                f"{url}/deny",
+                json={
+                    "snapshot_id": review["snapshot_id"],
+                    "expected_draft": review["draft"],
+                    "expected_draft_version": review["draft_version"],
+                },
+            )
+            assert response.status_code == 200
+            assert (
+                await daemon.queue.wait_for_decision(review_id, token)
+            ).decision == Decision.DENY
+            daemon.queue._expire_waiter(review_id, token)
+        else:
+            daemon.queue._expire_waiter(review_id, token)
+            monkeypatch.setattr(
+                "serve_review.workspace.source_status",
+                lambda _: {"available": False, "current": None, "error": "unavailable"},
+            )
+        decisions = []
+        monkeypatch.setattr(daemon.queue, "decide", lambda *args: decisions.append(args))
+        approvals = []
+        monkeypatch.setattr(
+            cache, "store_decision", lambda *args, **kwargs: approvals.append(args)
+        )
+        events = daemon.queue.subscribe_browser()
+        response = await client.delete(f"/api/workspaces/{review_id}")
+        assert response.status_code == 200
+        assert daemon.queue.store.load(review_id) is None
+        assert daemon.queue.get_review(review_id) is None
+        assert (await client.get(url)).status_code == 404
+        assert events.get_nowait() == {"event": "review_removed", "id": review_id}
+        assert events.empty()
+        assert decisions == []
+        assert approvals == []
+
+    async def test_remote_client_cannot_submit_workspace_source(
+        self, daemon: DaemonServer, sample_review: ReviewRequest, source_state: tuple[dict, dict]
+    ) -> None:
+        transport = ASGITransport(app=daemon.app, client=("192.0.2.1", 12345))
+        async with AsyncClient(transport=transport, base_url="http://test") as remote:
+            response = await remote.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source_state[0]}
+            )
+        assert response.status_code == 403
+        assert daemon.queue.get_summaries() == []
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("comments", {}), ("overall", []), ("descriptionComment", None), ("ticks", [])],
+    )
+    async def test_draft_rejects_invalid_field_types(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        field: str,
+        value: object,
+    ) -> None:
+        review_id, review = await self.open_workspace(client, sample_review, source_state[0])
+        draft = dict(review["draft"])
+        draft[field] = value
+        response = await client.post(
+            f"/api/queue/{review_id}/draft",
+            json={
+                **draft,
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert response.status_code == 400
+        assert (await client.get(f"/api/queue/{review_id}")).json()["draft"] == review["draft"]
+
+    async def test_draft_refresh_and_snapshot_bound_decisions(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source, current = source_state
+        review_id, original = await self.open_workspace(client, sample_review, source)
+        url = f"/api/queue/{review_id}"
+        draft = {
+            "comments": [],
+            "overall": "notes",
+            "descriptionComment": "",
+            "ticks": {"0:0": True},
+        }
+        saved = await client.post(
+            f"{url}/draft",
+            json={
+                **draft,
+                "snapshot_id": original["snapshot_id"],
+                "expected_draft": original["draft"],
+                "expected_draft_version": original["draft_version"],
+            },
+        )
+        assert saved.status_code == 200
+        assert (await client.get(url)).json()["draft"] == draft
+        status = (await client.get(f"{url}/status")).json()
+        assert status["available"] is True
+        assert status["changed"] is False
+
+        updated = ReviewRequest.from_dict(sample_review.to_dict())
+        updated.push_info = replace(updated.push_info, local_sha="c" * 40)
+        current["head"] = updated.push_info.local_sha
+        assert (await client.get(f"{url}/status")).json()["changed"] is True
+        stale_source = await client.post(
+            f"{url}/approve",
+            json={
+                "snapshot_id": original["snapshot_id"],
+                "expected_draft": draft,
+                "expected_draft_version": original["draft_version"] + 1,
+            },
+        )
+        assert stale_source.status_code == 409
+        captured = []
+
+        def build(_source: dict, _review: ReviewRequest, revision: dict) -> ReviewRequest:
+            captured.append(dict(revision))
+            return updated
+
+        monkeypatch.setattr("serve_review.daemon.build_workspace_review", build)
+        response = await client.post(f"{url}/refresh")
+        assert response.status_code == 200
+        assert captured == [current]
+        refreshed = response.json()
+        assert refreshed["snapshot_id"] != original["snapshot_id"]
+        assert refreshed["draft"]["overall"] == "notes"
+        assert refreshed["draft"]["ticks"] == {"0:0": True}
+        assert (await client.get(f"{url}/status")).json()["changed"] is False
+
+        stale_draft = await client.post(
+            f"{url}/draft",
+            json={
+                **draft,
+                "snapshot_id": original["snapshot_id"],
+                "expected_draft": refreshed["draft"],
+                "expected_draft_version": refreshed["draft_version"],
+            },
+        )
+        assert stale_draft.status_code == 409
+        for action in ("approve", "deny"):
+            response = await client.post(
+                f"{url}/{action}",
+                json={
+                    "snapshot_id": original["snapshot_id"],
+                    "expected_draft": refreshed["draft"],
+                    "expected_draft_version": refreshed["draft_version"],
+                },
+            )
+            assert response.status_code == 409
+        assert (await client.get(url)).json()["draft"] == refreshed["draft"]
+
+    @pytest.mark.parametrize("action", ["approve", "deny"])
+    async def test_verdict_retains_workspace_and_delivers_reviewed_hunks(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        action: str,
+    ) -> None:
+        review_id, review = await self.open_workspace(client, sample_review, source_state[0])
+        url = f"/api/queue/{review_id}"
+        draft = {**review["draft"], "ticks": {"0:0": True, "999:0": True}}
+        assert (
+            await client.post(
+                f"{url}/draft",
+                json={
+                    **draft,
+                    "snapshot_id": review["snapshot_id"],
+                    "expected_draft": review["draft"],
+                    "expected_draft_version": review["draft_version"],
+                },
+            )
+        ).status_code == 200
+        response = await client.post(
+            f"{url}/{action}",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": draft,
+                "expected_draft_version": review["draft_version"] + 1,
+                "reviewed_hunks": ["999:0"],
+                "snapshot": {"base": "forged", "head": "forged"},
+                "hunks": [{"new_path": "forged", "reviewed": True}],
+                "overall_comment": "done",
+            },
+        )
+        assert response.status_code == 200
+        decision = await asyncio.wait_for(daemon.queue.wait_for_decision(review_id), timeout=1)
+        assert decision.reviewed_hunks == ["0:0"]
+        assert decision.snapshot == {
+            "id": review["snapshot_id"],
+            **source_state[1],
+            "diff_base": None,
+        }
+        assert decision.hunks[0]["new_path"] == sample_review.files[0].new_path
+        assert decision.hunks[0]["key"] == "0:0"
+        assert decision.hunks[0]["header"] == sample_review.files[0].hunks[0].header
+        assert decision.hunks[0]["reviewed"] is True
+        assert (
+            decision.hunks[0]["lines"][0]["content"]
+            == sample_review.files[0].hunks[0].lines[0].content
+        )
+        stream = await client.get(f"{url}/decision")
+        assert stream.status_code == 200
+        assert '"reviewed_hunks": ["0:0"]' in stream.text
+        retained = (await client.get(url)).json()
+        assert retained["decision"]["decision"] == action
+        assert retained["decision"]["reviewed_hunks"] == ["0:0"]
+        assert retained["decision"]["snapshot"] == decision.snapshot
+        assert retained["decision"]["hunks"] == decision.hunks
+        assert retained["decision_revision"] == review["snapshot_id"]
+        assert any(item["id"] == review_id for item in (await client.get("/api/queue")).json())
+        restarted = DaemonServer(host="127.0.0.1", port=8567)
+        assert restarted.queue.get_review(review_id) is not None
+        assert restarted.queue.store.load(review_id)["decision"]["decision"] == action
+
+    @pytest.mark.parametrize("mode", ["hook", "claude-hook"])
+    async def test_hook_approval_uses_pinned_head_when_branch_moves(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        tmp_path: Path,
+        mode: str,
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+        git("-c", "init.defaultBranch=main", "init", "-q")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "Test")
+        git("config", "commit.gpgsign", "false")
+        git("commit", "--allow-empty", "-q", "-m", "base")
+        git("checkout", "-q", "-b", "feature")
+        git("commit", "--allow-empty", "-q", "-m", "reviewed")
+        pinned = git("rev-parse", "HEAD")
+        review = ReviewRequest.from_dict(sample_review.to_dict())
+        review.push_info = replace(review.push_info, repo_path=str(repo), local_sha=pinned)
+        source = {"repo_path": str(repo), "base": "main", "head": "feature", "mode": mode}
+        submission = await client.post(
+            "/api/queue", json={"review": review.to_dict(), "source": source}
+        )
+        assert submission.status_code == 201
+        review_id = submission.json()["review_id"]
+        token = submission.json()["waiter_token"]
+        url = f"/api/queue/{review_id}"
+        workspace = (await client.get(url)).json()
+        snapshot = workspace["snapshot_id"]
+        git("commit", "--allow-empty", "-q", "-m", "later")
+        assert (await client.get(f"{url}/status")).json()["changed"] is True
+
+        response = await client.post(
+            f"{url}/approve",
+            json={
+                "snapshot_id": snapshot,
+                "expected_draft": workspace["draft"],
+                "expected_draft_version": workspace["draft_version"],
+            },
+        )
+        assert response.status_code == 200
+        assert (
+            await daemon.queue.wait_for_decision(review_id, token)
+        ).decision == Decision.APPROVE
+
+    @pytest.mark.parametrize("field", ["base", "description"])
+    async def test_hook_approval_still_checks_other_source_inputs(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+        field: str,
+    ) -> None:
+        source, current = source_state
+        source["mode"] = "hook"
+
+        def status(resolved_source: dict) -> dict:
+            resolved = dict(current)
+            if resolved_source["head"] == sample_review.push_info.local_sha:
+                resolved["head"] = sample_review.push_info.local_sha
+            return {"available": True, "current": resolved, "error": None}
+
+        monkeypatch.setattr("serve_review.workspace.source_status", status)
+        review_id, review = await self.open_workspace(client, sample_review, source)
+        current["head"] = "c" * 40
+        current[field] = "changed"
+        response = await client.post(
+            f"/api/queue/{review_id}/approve",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert response.status_code == 409
+
+    async def test_hook_approval_rejects_unavailable_pinned_head(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source, current = source_state
+        source["mode"] = "hook"
+        review_id, review = await self.open_workspace(client, sample_review, source)
+
+        def status(resolved_source: dict) -> dict:
+            if resolved_source["head"] == sample_review.push_info.local_sha:
+                return {"available": False, "current": None, "error": "missing commit"}
+            return {"available": True, "current": dict(current), "error": None}
+
+        monkeypatch.setattr("serve_review.workspace.source_status", status)
+        response = await client.post(
+            f"/api/queue/{review_id}/approve",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert response.status_code == 409
+
+    async def test_refreshed_hook_cannot_approve_different_pending_push(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source, current = source_state
+        source["mode"] = "hook"
+        submission = await client.post(
+            "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+        )
+        review_id = submission.json()["review_id"]
+        token = submission.json()["waiter_token"]
+        url = f"/api/queue/{review_id}"
+        updated = ReviewRequest.from_dict(sample_review.to_dict())
+        updated.push_info = replace(updated.push_info, local_sha="c" * 40)
+        current["head"] = updated.push_info.local_sha
+        monkeypatch.setattr("serve_review.daemon.build_workspace_review", lambda *_: updated)
+        refreshed = await client.post(f"{url}/refresh")
+        assert refreshed.status_code == 200
+        snapshot = refreshed.json()["snapshot_id"]
+        response = await client.post(
+            f"{url}/approve",
+            json={
+                "snapshot_id": snapshot,
+                "expected_draft": refreshed.json()["draft"],
+                "expected_draft_version": refreshed.json()["draft_version"],
+            },
+        )
+        assert response.status_code == 409
+        assert "Deny the push and retry" in response.json()["error"]
+        assert not daemon.queue._waiter_decisions[token].done()
+        assert (
+            await client.post(
+                f"{url}/deny",
+                json={
+                    "snapshot_id": snapshot,
+                    "expected_draft": refreshed.json()["draft"],
+                    "expected_draft_version": refreshed.json()["draft_version"],
+                },
+            )
+        ).status_code == 200
+        assert (await daemon.queue.wait_for_decision(review_id, token)).decision == Decision.DENY
+
+    async def test_pending_push_retry_hides_previous_decision(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source = {**source_state[0], "mode": "hook"}
+        submission = await client.post(
+            "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+        )
+        review_id = submission.json()["review_id"]
+        first_token = submission.json()["waiter_token"]
+        url = f"/api/queue/{review_id}"
+        review = (await client.get(url)).json()
+        snapshot = review["snapshot_id"]
+        assert (
+            await client.post(
+                f"{url}/approve",
+                json={
+                    "snapshot_id": snapshot,
+                    "expected_draft": review["draft"],
+                    "expected_draft_version": review["draft_version"],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await daemon.queue.wait_for_decision(review_id, first_token)
+        ).decision == Decision.APPROVE
+        assert (await client.get(url)).json()["decision"]["decision"] == "approve"
+
+        retry = await client.post(
+            "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+        )
+        assert retry.status_code == 201
+        assert retry.json()["review_id"] == review_id
+        token = retry.json()["waiter_token"]
+        assert not daemon.queue._waiter_decisions[token].done()
+        assert (await client.get(url)).json()["decision"] is None
+        summary = next(
+            item for item in (await client.get("/api/queue")).json() if item["id"] == review_id
+        )
+        assert summary["decision"] is None
+        reconciled = await client.post(
+            f"{url}/reconcile",
+            json={"snapshot_id": snapshot, "review": review, "draft": review["draft"]},
+        )
+        assert reconciled.status_code == 200
+        assert reconciled.json()["decision"] is None
+        monkeypatch.setattr("serve_review.daemon.build_workspace_review", lambda *_: sample_review)
+        refreshed = await client.post(f"{url}/refresh")
+        assert refreshed.status_code == 200
+        assert refreshed.json()["decision"] is None
+        snapshot = refreshed.json()["snapshot_id"]
+        assert (
+            await client.post(
+                f"{url}/approve",
+                json={
+                    "snapshot_id": snapshot,
+                    "expected_draft": refreshed.json()["draft"],
+                    "expected_draft_version": refreshed.json()["draft_version"],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await daemon.queue.wait_for_decision(review_id, token)
+        ).decision == Decision.APPROVE
+        assert (await client.get(url)).json()["decision"]["decision"] == "approve"
+
+    @pytest.mark.parametrize("difference", ["sha", "diff", "description"])
+    async def test_approval_rejects_mismatched_pending_push(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        difference: str,
+    ) -> None:
+        source, _ = source_state
+        source["mode"] = "hook"
+        review_id, review = await self.open_workspace(client, sample_review, source)
+        other = ReviewRequest.from_dict(sample_review.to_dict())
+        if difference == "sha":
+            other.push_info = replace(other.push_info, local_sha="c" * 40)
+        elif difference == "diff":
+            other.files.clear()
+        else:
+            other.pr_description = "different push"
+        second = await client.post(
+            "/api/queue", json={"review": other.to_dict(), "source": source}
+        )
+        assert second.status_code == 201
+        assert second.json()["review_id"] == review_id
+        response = await client.post(
+            f"/api/queue/{review_id}/approve",
+            json={
+                "snapshot_id": review["snapshot_id"],
+                "expected_draft": review["draft"],
+                "expected_draft_version": review["draft_version"],
+            },
+        )
+        assert response.status_code == 409
+        assert (await client.get(f"/api/queue/{review_id}")).json()["decision"] is None
+
+    async def test_push_waiter_disconnect_and_expiry(
+        self,
+        live_daemon: tuple[DaemonServer, str],
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        daemon, base_url = live_daemon
+        source = {**source_state[0], "mode": "hook"}
+        other = ReviewRequest.from_dict(sample_review.to_dict())
+        other.push_info = replace(other.push_info, local_sha="c" * 40)
+        async with AsyncClient(base_url=base_url, timeout=5) as client:
+            first = await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+            )
+            second = await client.post(
+                "/api/queue", json={"review": other.to_dict(), "source": source}
+            )
+            third = await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+            )
+            assert third.status_code == 201
+            assert third.json()["review_id"] == first.json()["review_id"]
+            assert first.status_code == second.status_code == 201
+            review_id = first.json()["review_id"]
+            assert second.json()["review_id"] == review_id
+            first_token = first.json()["waiter_token"]
+            second_token = second.json()["waiter_token"]
+            assert first_token and second_token and first_token != second_token
+            url = f"/api/queue/{review_id}"
+            third_token = third.json()["waiter_token"]
+            assert third_token and third_token not in (first_token, second_token)
+            workspace = (await client.get(url)).json()
+            snapshot_id = workspace["snapshot_id"]
+            assert (
+                await client.post(
+                    f"{url}/approve",
+                    json={
+                        "snapshot_id": snapshot_id,
+                        "expected_draft": workspace["draft"],
+                        "expected_draft_version": workspace["draft_version"],
+                    },
+                )
+            ).status_code == 409
+
+            async with client.stream(
+                "GET", f"{url}/decision", params={"waiter": second_token}
+            ) as stream:
+                assert stream.status_code == 200
+                assert second_token in daemon.queue._connected_waiters
+                daemon.queue._expire_waiter(review_id, second_token)
+                assert second_token in daemon.queue._pending_pushes[review_id]
+                daemon.queue._expire_waiter(review_id, first_token)
+                assert first_token not in daemon.queue._pending_pushes[review_id]
+                assert second_token in daemon.queue._pending_pushes[review_id]
+                expired = await client.get(f"{url}/decision", params={"waiter": first_token})
+                assert expired.status_code == 409
+                assert (
+                    await client.post(
+                        f"{url}/approve",
+                        json={
+                            "snapshot_id": snapshot_id,
+                            "expected_draft": workspace["draft"],
+                            "expected_draft_version": workspace["draft_version"],
+                        },
+                    )
+                ).status_code == 409
+
+            async def wait_for_disconnect() -> None:
+                while second_token in daemon.queue._pending_pushes.get(review_id, {}):
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(wait_for_disconnect(), timeout=2)
+            assert third_token in daemon.queue._pending_pushes[review_id]
+            daemon.queue._expire_waiter(review_id, third_token)
+            expired = await client.get(f"{url}/decision", params={"waiter": second_token})
+            assert expired.status_code == 409
+            assert (
+                await client.post(
+                    f"{url}/approve",
+                    json={
+                        "snapshot_id": snapshot_id,
+                        "expected_draft": workspace["draft"],
+                        "expected_draft_version": workspace["draft_version"],
+                    },
+                )
+            ).status_code == 200
+
+    async def test_decision_revision_remains_stale_after_refresh_and_restart(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source, current = source_state
+        review_id, original = await self.open_workspace(client, sample_review, source)
+        url = f"/api/queue/{review_id}"
+        verdict = await client.post(
+            f"{url}/approve",
+            json={
+                "snapshot_id": original["snapshot_id"],
+                "expected_draft": original["draft"],
+                "expected_draft_version": original["draft_version"],
+            },
+        )
+        assert verdict.status_code == 200
+        updated = ReviewRequest.from_dict(sample_review.to_dict())
+        updated.push_info = replace(updated.push_info, local_sha="c" * 40)
+        current["head"] = updated.push_info.local_sha
+        monkeypatch.setattr("serve_review.daemon.build_workspace_review", lambda *_: updated)
+        refreshed = await client.post(f"{url}/refresh")
+        assert refreshed.status_code == 200
+        assert refreshed.json()["snapshot_id"] != original["snapshot_id"]
+        assert refreshed.json()["decision_revision"] == original["snapshot_id"]
+        assert refreshed.json()["decision"] is None
+        restarted = DaemonServer(host="127.0.0.1", port=8567)
+        transport = ASGITransport(app=restarted.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as after_restart:
+            restored = await after_restart.get(url)
+        assert restored.status_code == 200
+        assert restored.json()["snapshot_id"] == refreshed.json()["snapshot_id"]
+        assert restored.json()["decision_revision"] == original["snapshot_id"]
+        assert restored.json()["decision"] is None
+        stored = restarted.queue.store.load(review_id)
+        assert stored is not None
+        assert stored["decision_revision"] == original["snapshot_id"]
+        assert stored["decision"]["decision"] == "approve"
+
+    async def test_sweep_removes_expired_workspace_but_protects_pending_push(
+        self,
+        client: AsyncClient,
+        daemon: DaemonServer,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source, _ = source_state
+        submission = (
+            await client.post(
+                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+            )
+        ).json()
+        removable = submission["review_id"]
+        daemon.queue._expire_waiter(removable, submission["waiter_token"])
+        protected_source = {**source, "head": "other", "mode": "hook"}
+        protected, _ = await self.open_workspace(client, sample_review, protected_source)
+        monkeypatch.setattr(
+            "serve_review.workspace.source_status",
+            lambda _: {"available": False, "current": None, "error": "unavailable"},
+        )
+        store = daemon.queue.store
+        store.cleanup(grace_seconds=0)
+        cleanup = store.cleanup
+        monkeypatch.setattr(
+            store,
+            "cleanup",
+            lambda *, protected_ids: cleanup(grace_seconds=0, protected_ids=protected_ids),
+        )
+        calls = 0
+
+        async def sleep_once(_seconds: float) -> None:
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr("serve_review.daemon.asyncio.sleep", sleep_once)
+        events = daemon.queue.subscribe_browser()
+        await daemon._cache_sweep_loop()
+        assert store.load(removable) is None
+        assert daemon.queue.get_review(removable) is None
+        assert removable not in daemon.queue._workspace_ids
+        assert (await events.get()) == {"event": "review_removed", "id": removable}
+        assert store.load(protected) is not None
+        assert daemon.queue.get_review(protected) is not None
+        assert protected in daemon.queue._workspace_ids
+        assert daemon.queue._pending_pushes[protected]
+
+    async def test_remote_submission_cannot_read_repository(
+        self, daemon: DaemonServer, sample_review: ReviewRequest
+    ) -> None:
+        transport = ASGITransport(app=daemon.app, client=("192.0.2.1", 12345))
+        async with AsyncClient(transport=transport, base_url="http://test") as remote:
+            submitted = await remote.post("/api/queue", json={"review": sample_review.to_dict()})
+            review_id = submitted.json()["review_id"]
+            context = await remote.get(
+                f"/api/queue/{review_id}/context",
+                params={"file": sample_review.files[0].new_path},
+            )
+            commit = await remote.get(
+                f"/api/queue/{review_id}/commit",
+                params={"sha": sample_review.commits[0].sha},
+            )
+        assert context.status_code == 403
+        assert commit.status_code == 403
+
+    async def test_workspace_context_uses_trusted_source_and_review_paths(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        sample_review.push_info = replace(sample_review.push_info, repo_path="/untrusted")
+        source, _ = source_state
+        review_id, _ = await self.open_workspace(client, sample_review, source)
+        calls = []
+        monkeypatch.setattr(
+            "serve_review.daemon.get_file_context",
+            lambda *args: calls.append(args) or ["line"],
+        )
+        url = f"/api/queue/{review_id}/context"
+        file_path = sample_review.files[0].new_path
+        response = await client.get(url, params={"file": file_path})
+        assert response.status_code == 200
+        assert calls[0][0] == source["repo_path"]
+        assert (await client.get(url, params={"file": "secret.txt"})).status_code == 404
+        assert (
+            await client.get(url, params={"file": file_path, "sha": "f" * 40})
+        ).status_code == 404
+        commit = sample_review.commits[0]
+        assert (
+            await client.get(url, params={"file": commit.files[0], "sha": commit.sha})
+        ).status_code == 200
+        assert len(calls) == 2
+
+    async def test_submission_keeps_prior_waiter_decision(
+        self,
+        client: AsyncClient,
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+    ) -> None:
+        source = {**source_state[0], "mode": "hook"}
+        body = {"review": sample_review.to_dict(), "source": source}
+        first = (await client.post("/api/queue", json=body)).json()
+        url = f"/api/queue/{first['review_id']}"
+        workspace = (await client.get(url)).json()
+        snapshot = workspace["snapshot_id"]
+        assert (
+            await client.post(
+                f"{url}/approve",
+                json={
+                    "snapshot_id": snapshot,
+                    "expected_draft": workspace["draft"],
+                    "expected_draft_version": workspace["draft_version"],
+                },
+            )
+        ).status_code == 200
+        second = (await client.post("/api/queue", json=body)).json()
+        assert second["review_id"] == first["review_id"]
+        prior = await client.get(f"{url}/decision", params={"waiter": first["waiter_token"]})
+        assert '"decision": "approve"' in prior.text
+        assert (
+            await client.post(
+                f"{url}/deny",
+                json={
+                    "snapshot_id": snapshot,
+                    "expected_draft": workspace["draft"],
+                    "expected_draft_version": workspace["draft_version"],
+                },
+            )
+        ).status_code == 200
+        later = await client.get(f"{url}/decision", params={"waiter": second["waiter_token"]})
+        assert '"decision": "deny"' in later.text
+
+    async def test_tokenless_disconnect_does_not_orphan_push(
+        self,
+        live_daemon: tuple[DaemonServer, str],
+        sample_review: ReviewRequest,
+        source_state: tuple[dict, dict],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        daemon, base_url = live_daemon
+        monkeypatch.setattr("serve_review.daemon._SSE_KEEPALIVE_SECONDS", 0.01)
+        source = {**source_state[0], "mode": "hook"}
+        async with AsyncClient(base_url=base_url, timeout=5) as client:
+            submitted = (
+                await client.post(
+                    "/api/queue", json={"review": sample_review.to_dict(), "source": source}
+                )
+            ).json()
+            review_id = submitted["review_id"]
+            token = submitted["waiter_token"]
+            url = f"/api/queue/{review_id}"
+            async with client.stream("GET", f"{url}/decision", params={"waiter": token}) as push:
+                assert push.status_code == 200
+                async with client.stream("GET", f"{url}/decision") as observer:
+                    assert observer.status_code == 200
+                await asyncio.sleep(0.05)
+                assert daemon.queue.get_review(review_id).status == "pending"
+                workspace = (await client.get(url)).json()
+                snapshot = workspace["snapshot_id"]
+                response = await client.post(
+                    f"{url}/approve",
+                    json={
+                        "snapshot_id": snapshot,
+                        "expected_draft": workspace["draft"],
+                        "expected_draft_version": workspace["draft_version"],
+                    },
+                )
+                assert response.status_code == 200
+                chunks = []
+                async for chunk in push.aiter_text():
+                    chunks.append(chunk)
+                assert '"decision": "approve"' in "".join(chunks)

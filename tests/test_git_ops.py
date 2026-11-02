@@ -147,6 +147,8 @@ class TestBuildReviewRequest:
         # only the rebased branch commit should appear.
         assert len(review.commits) == 1
         assert review.commits[0].message == "branch commit"
+        assert review.diff_base == _git(clone, "rev-parse", "origin/main")
+        assert review.diff_base != review.push_info.remote_sha
 
     def test_falls_back_to_remote_sha_with_no_upstream(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -164,6 +166,42 @@ class TestBuildReviewRequest:
         # the second commit.
         assert len(review.commits) == 1
         assert review.commits[0].message == "second"
+        assert review.diff_base == a
+
+    def test_new_branch_diff_base_is_empty_tree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = _init_repo(tmp_path)
+        head = _commit(repo, "file.txt", "new\n", "new file")
+        monkeypatch.chdir(repo)
+        review = build_review_request(self._push(remote="0" * 40, local=head))
+        assert review.diff_base == _git(repo, "hash-object", "-t", "tree", "/dev/null")
+
+    def test_divergent_ref_snapshot_records_diff_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from serve_review.models import Decision, ReviewDecision
+        from serve_review.workspace import WorkspaceStore
+
+        repo = _init_repo(tmp_path)
+        fork = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "-q", "-b", "feature")
+        head = _commit(repo, "feature.txt", "feature\n", "feature")
+        _git(repo, "checkout", "-q", "main")
+        base_tip = _commit(repo, "main.txt", "main\n", "main")
+        monkeypatch.chdir(repo)
+        review = build_review_from_refs("main", "feature")
+        assert review.diff_base == fork
+        store = WorkspaceStore(tmp_path / "store")
+        state = store.open({"repo_path": str(repo), "base": "main", "head": "feature"}, review)
+        saved = store.set_decision(
+            state["id"], ReviewDecision(Decision.APPROVE), state["revision"]
+        )
+        snapshot = saved["decision"]["snapshot"]
+        assert snapshot["base"] == base_tip
+        assert snapshot["head"] == head
+        assert snapshot["diff_base"] == fork
+        assert [file.new_path for file in review.files] == ["feature.txt"]
 
     def test_plain_head_branch_is_preserved_in_push_metadata(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

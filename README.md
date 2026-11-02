@@ -22,13 +22,22 @@ Particularly useful for the "iterate and force-push" workflow on existing PRs, w
 
    <img src="assets/mobile-overview.png" alt="Mobile review UI: tab bar with two concurrent reviews, file diff with collapse controls" width="320">
 
-4. Read the diff, tap a line to leave a comment, then **Approve** or **Request Changes**:
+4. Read the diff, mark reviewed hunks, tap a line to leave a comment, then **Approve** or **Request Changes**:
 
    <img src="assets/mobile-comment.png" alt="Composing an inline line comment in the mobile review UI" width="320">
 
-5. Approve: the push proceeds. Deny: the push is blocked, your line comments and overall message are returned as structured JSON. An AI agent that initiated the push reads that JSON directly and acts on each comment without further prompting.
+5. The decision returns to the waiting CLI. Request Changes blocks the push and returns comments and the overall message as structured JSON. An AI agent that initiated the push reads that JSON directly and acts on each comment without further prompting. Approve lets the push proceed only for the reviewed content.
 
-The daemon stays running in the background, so multiple repos can submit reviews simultaneously and you'll see them as separate tabs in the UI. Approved decisions are cached for 48 hours: if you re-push the same diff content (e.g. after a rebase that doesn't change any lines), the result is replayed instantly without re-prompting.
+Review workspaces persist on the server across daemon restarts. A later push reuses a workspace when it resolves to the same repository, base ref, and head ref. Comments and hunk review marks remain available when a new review starts. When content changes, unchanged hunks keep their marks; changed or ambiguous hunks reset. Comments remain visible, and comments whose anchors cannot be mapped safely are marked outdated.
+
+Each verdict applies only to the exact review snapshot it approved or rejected. A pending push cannot use an approval if the reviewed content changes while that decision is pending. After a decision, a dismissible acknowledgement lets you leave the UI without waiting for the CLI. When refs or the PR description file change, refresh the workspace explicitly with **Refresh** to load the new review snapshot; the UI detects that an update is available and shows a dismissible notification.
+
+Use **Remove** and confirm to delete a saved workspace and its comments, hunk marks, and verdict. You can remove a decided or unavailable workspace. Removal is rejected while a hook is waiting for a decision, so an active push cannot lose its review.
+Removing a workspace clears only the local draft on the page where you confirm removal; unsaved drafts from other pages remain available. If another page removes the workspace, the UI detects the missing workspace even if it missed the live notification, shows a notice, and preserves this page's nonempty draft, even if autosave completed, because the server copy is gone. On SSE reconnect, the UI reconciles the queue and checks saved drafts and snapshots; if the server draft or snapshot changed, reconcile before editing again. Recovery on reopen is explicit. If local storage is unavailable, the old review remains read-only so you can copy its draft.
+
+If a draft update or decision conflicts with a concurrent change, the UI rejects the request and preserves the local draft and its merge base across reloads. Active pages detect newer server drafts, including changes made by another server, and ignore their own or older updates once the save queue settles. For same-snapshot remote draft updates, a page without local changes adopts the latest draft; if an editor is open, adoption waits until focus leaves it or the inline comment form closes. Adoption updates draft controls without rebuilding the diff, preserving file collapse and expanded context. Changed snapshots require explicit **Reconcile** or **Refresh**. A server draft-version check rejects delayed saves or decisions when the draft has changed, even if the values appear unchanged. On load, a prompt lists saved local drafts by time and comment count; choose one to recover it, or cancel to leave all records unchanged. Recovery records can include pending writes and reverted edits, even when the local draft matches the last acknowledged server draft. A record is retired from the recovery prompt only after queued writes acknowledge the latest local state; the underlying record remains stored, and later changes in its live tab can create a new recoverable version. Older recovery records without a saved server version need reconciliation before use. Use **Reconcile** to merge against the stored snapshot; this does not require source availability. **Refresh** checks the source and rebuilds the review only if it changed. If both copies changed the same item, choose the local or remote version; **Cancel** keeps the local draft unsaved. Review the reconciled workspace before submitting again.
+
+The daemon stays running in the background, so multiple repos can submit reviews simultaneously and you'll see them as separate tabs in the UI.
 
 ## The daemon
 
@@ -47,12 +56,13 @@ serve-review daemon start
 
 State lives in `~/.cache/serve-review/`:
 - `daemon-{port}.pid` — one per running daemon
-- `decisions/{hash}.json` — cached approve/deny decisions, swept after 48h
+- `workspaces/` — persistent review workspaces, including comments, hunk marks, and snapshot-bound verdicts
+- `decisions/{hash}.json` — cached approvals for legacy reviews without a workspace, swept after 48h; workspace verdicts are bound to their snapshot and are not cached
 - `daemon.log` — uvicorn output, truncated on restart if over 10 MiB
 
 By default the daemon binds to `0.0.0.0` so devices on your local network or Tailnet can reach it. The trust boundary is your network — there is no auth layer. Pass `--host 127.0.0.1` to bind loopback only. Enabling HTTPS (see below) is recommended whenever the daemon is reachable from another device.
 
-If the daemon can't be reached for any reason, the hook falls back to a one-shot standalone server on the same port (or an ephemeral one if the port is taken). The `--standalone` flag bypasses the daemon entirely.
+If the daemon cannot be reached, the hook starts a standalone server on an ephemeral port. The standalone server uses persistent workspace storage and remains available after the CLI verdict. The `--standalone` flag bypasses the daemon and also uses an ephemeral port, so it does not conflict with the daemon.
 
 ## Install
 
@@ -139,7 +149,13 @@ Dark-themed, mobile-first diff viewer on port 8567. Prism.js and Mermaid 11.12.2
 
 - PR descriptions support GitHub-style Markdown, including tables, task lists, alerts, and Mermaid fenced diagrams. Invalid diagrams display their source. A saved description comment appears in the comment summary and jumps back to the description.
 - Line-level inline comments, similar to GitHub's review UI
-- Approve / Request Changes buttons in a fixed bottom bar
+- Mark reviewed hunks; marks persist with the workspace and carry forward only when hunk content is unchanged and unambiguous.
+- Comments persist across reviews. Comments that cannot be mapped safely to the current diff remain visible as outdated.
+- Use **Refresh** to load changed base/head refs or PR description-file content. The UI detects an available update in the background and shows a dismissible notification.
+- Approve / Request Changes buttons in a fixed bottom bar. Verdicts are bound to the review snapshot; a pending push cannot proceed on an approval for changed content.
+
+Verdict JSON includes `snapshot` with the snapshot ID, `base`, `head`, and `diff_base`. For workspace reviews, `base` is the resolved base-ref tip; otherwise it is the push remote SHA. `diff_base` is the exact base object used to generate the diff, usually the merge-base and possibly the empty-tree SHA for a new branch; it is null in older reviews that lack this field. `hunks` contains each hunk's paths, header, lines, and `reviewed` tick state. Each hunk's key is its zero-based `file_index:hunk_index`; `reviewed_hunks` contains the keys of ticked hunks. For legacy submissions without a workspace, the snapshot ID is null and `base` and `head` are the submitted revisions.
+
 Installable as a PWA on Android Chrome. Static port means you can pin it to your home screen and it stays at the same address. **Note:** PWA installation requires HTTPS; see [HTTPS setup](#https) below.
 
 ## Configuration
@@ -151,7 +167,7 @@ serve-review --port 9000
 # Bind to a specific interface (default 0.0.0.0; trust boundary is your network)
 serve-review --host 127.0.0.1
 
-# One-shot standalone (no daemon, no cache, blocks the calling process)
+# Standalone server (no daemon; persistent workspaces; remains available after the verdict)
 serve-review --standalone
 ```
 

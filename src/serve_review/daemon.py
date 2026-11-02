@@ -16,15 +16,17 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import hashlib
 import importlib.resources
+import ipaddress
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 import uuid
-from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -32,7 +34,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from serve_review import cache
-from serve_review.git_ops import get_commit_diff, get_file_context
+from serve_review.git_ops import get_file_context
 from serve_review.models import (
     CachedDecision,
     Decision,
@@ -40,7 +42,14 @@ from serve_review.models import (
     ReviewQueueItem,
     ReviewRequest,
     compute_diff_hash,
-    serialize_for_json,
+)
+from serve_review.workspace import (
+    WorkspaceConflict,
+    WorkspaceDraftConflict,
+    WorkspaceInUse,
+    WorkspaceStore,
+    reconcile_draft,
+    source_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +94,18 @@ def _strip_refs_heads(ref: str) -> str:
     return ref
 
 
+def _is_loopback(host: str | None) -> bool:
+    if host is None:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 async def _read_json_body(request: Request) -> Any:
     """Read and parse a JSON request body with a size cap.
 
@@ -109,6 +130,108 @@ async def _read_json_body(request: Request) -> Any:
         return JSONResponse({"error": f"invalid JSON: {exc}"}, status_code=400)
 
 
+def _collector_script(script: str) -> str:
+    """Load the daemon's package without adding the reviewed repository to sys.path."""
+    package_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    return f"import sys\nsys.path.insert(0, {package_root!r})\n" + script
+
+
+def build_workspace_review(
+    source: dict[str, Any], original: ReviewRequest, source_revision: dict[str, Any] | None = None
+) -> ReviewRequest:
+    """Collect a review in its repository without changing the daemon's working directory."""
+    script = (
+        "import json,sys\n"
+        "from dataclasses import replace\n"
+        "import serve_review.git_ops as git\n"
+        "from serve_review.models import ReviewRequest\n"
+        "d=json.load(sys.stdin); s=d['source']; v=d['revision']\n"
+        "old=ReviewRequest.from_dict(d['review'])\n"
+        "base=v['base']; sha=v['head']\n"
+        "if s.get('mode') == 'hook':\n"
+        " git.find_upstream_default=lambda: base\n"
+        " r=git.build_review_request(replace(old.push_info,local_sha=sha))\n"
+        "else:\n"
+        " r=git.build_review_from_refs(base,sha)\n"
+        " r.push_info=replace(r.push_info,local_ref=old.push_info.local_ref,"
+        "remote_ref=old.push_info.remote_ref,remote_name=old.push_info.remote_name,"
+        "remote_url=old.push_info.remote_url)\n"
+        "r.pr_description=(open(s['description_path'],encoding='utf-8').read() "
+        "if s.get('description_path') else s.get('description'))\n"
+        "print(json.dumps(r.to_dict()))\n"
+    )
+    if source_revision is None:
+        status = source_status(source)
+        if not status["available"]:
+            raise ValueError(status["error"])
+        source_revision = status["current"]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _collector_script(script)],
+        input=json.dumps(
+            {"source": source, "review": original.to_dict(), "revision": source_revision}
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=source["repo_path"],
+    )
+    review = ReviewRequest.from_dict(json.loads(result.stdout))
+    description = (
+        hashlib.sha256(review.pr_description.encode("utf-8")).hexdigest()
+        if review.pr_description is not None
+        else None
+    )
+    if description != source_revision.get("description"):
+        raise ValueError("PR description changed during review collection")
+    return review
+
+
+def workspace_commit_diff(repo_path: str, sha: str) -> list[dict[str, Any]]:
+    script = (
+        "import json,sys\n"
+        "from dataclasses import asdict\n"
+        "from serve_review.git_ops import get_commit_diff\n"
+        "from serve_review.models import serialize_for_json\n"
+        "print(json.dumps(serialize_for_json("
+        "[asdict(f) for f in get_commit_diff(sys.argv[1])])))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _collector_script(script), sha],
+        cwd=repo_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    files: object = json.loads(result.stdout)
+    if not isinstance(files, list) or not all(isinstance(file, dict) for file in files):
+        raise ValueError("invalid commit diff output")
+    return cast("list[dict[str, Any]]", files)
+
+
+def workspace_review(workspace: dict[str, Any], pending_push: bool = False) -> dict[str, Any]:
+    result = dict(workspace["review"])
+    decision = (
+        workspace.get("decision")
+        if not pending_push and workspace.get("decision_revision") == workspace["revision"]
+        else None
+    )
+    result.update(
+        workspace_id=workspace["id"],
+        snapshot_id=workspace["revision"],
+        draft=workspace["draft"],
+        draft_version=workspace.get("draft_version", 0),
+        decision=decision,
+        decision_revision=workspace.get("decision_revision"),
+    )
+    return result
+
+
+class _DecisionEvent(asyncio.Event):
+    def __init__(self) -> None:
+        super().__init__()
+        self.decision: ReviewDecision | None = None
+
+
 class ReviewQueue:
     """In-memory queue of pending and recently-decided reviews.
 
@@ -119,11 +242,103 @@ class ReviewQueue:
 
     def __init__(self) -> None:
         self._items: dict[str, ReviewQueueItem] = {}
-        self._client_events: dict[str, asyncio.Event] = {}
+        self._client_events: dict[str, _DecisionEvent] = {}
         self._browser_subscribers: list[asyncio.Queue[dict[str, Any]]] = []
+        self.store = WorkspaceStore()
+        self._workspace_ids: set[str] = set()
+        self._pending_pushes: dict[str, dict[str, tuple[str, str] | None]] = {}
+        self._waiter_decisions: dict[str, asyncio.Future[ReviewDecision]] = {}
+        self._waiter_leases: dict[str, int] = {}
+        self._trusted_repos: dict[str, str] = {}
+        self._connected_waiters: set[str] = set()
+        for workspace in self.store.list():
+            review = ReviewRequest.from_dict(workspace["review"])
+            review_id = workspace["id"]
+            self._workspace_ids.add(review_id)
+            self._items[review_id] = ReviewQueueItem(
+                id=review_id,
+                diff_hash=compute_diff_hash(review.files, review.pr_description),
+                review=review,
+                status="decided"
+                if workspace.get("decision")
+                and workspace.get("decision_revision") == workspace["revision"]
+                else "orphaned",
+                decision=None,
+                submitted_at=workspace["updated_at"],
+                decided_at=None,
+            )
+            self._client_events[review_id] = _DecisionEvent()
 
     def __len__(self) -> int:
         return len(self._items)
+
+    def workspace_review(self, workspace: dict[str, Any]) -> dict[str, Any]:
+        pending = any(
+            not self._waiter_decisions[token].done()
+            for token in self._pending_pushes.get(workspace["id"], {})
+        )
+        return workspace_review(workspace, pending_push=pending)
+
+    def submit_workspace(
+        self, source: dict[str, Any], review: ReviewRequest
+    ) -> tuple[str, None, str | None]:
+        workspace, lease = self.store.open_waiting(
+            source, review, source_revision=source.get("source_revision")
+        )
+        review_id = workspace["id"]
+        self._workspace_ids.add(review_id)
+        token = uuid.uuid4().hex
+        self._waiter_decisions[token] = asyncio.get_running_loop().create_future()
+        self._waiter_leases[token] = lease
+        pending = None
+        if source.get("mode") in ("hook", "claude-hook"):
+            pending = (
+                review.push_info.local_sha,
+                compute_diff_hash(review.files, review.pr_description),
+            )
+        self._pending_pushes.setdefault(review_id, {})[token] = pending
+        asyncio.get_running_loop().call_later(60, self._expire_waiter, review_id, token)
+        item = self._items.get(review_id)
+        if item is None:
+            item = ReviewQueueItem(
+                id=review_id,
+                diff_hash=compute_diff_hash(review.files, review.pr_description),
+                review=ReviewRequest.from_dict(workspace["review"]),
+                status="pending",
+                decision=None,
+                submitted_at=time.time(),
+                decided_at=None,
+            )
+            self._items[review_id] = item
+            self._client_events[review_id] = _DecisionEvent()
+        elif item.status != "pending":
+            item.status = "pending"
+            item.decision = None
+            item.decided_at = None
+            self._reset_client_event(review_id)
+        self._publish({"event": "review_added", "id": review_id, "summary": self._summary(item)})
+        return review_id, None, token
+
+    def _reset_client_event(self, review_id: str) -> None:
+        event = self._client_events[review_id]
+        if event.is_set():
+            self._client_events[review_id] = _DecisionEvent()
+
+    def _expire_waiter(self, review_id: str, token: str) -> None:
+        if (
+            token in self._pending_pushes.get(review_id, {})
+            and token not in self._connected_waiters
+        ):
+            self._remove_waiter(review_id, token)
+            if not self._pending_pushes.get(review_id):
+                self.mark_client_disconnected(review_id)
+
+    def _remove_waiter(self, review_id: str, token: str) -> None:
+        self._pending_pushes.get(review_id, {}).pop(token, None)
+        self._waiter_decisions.pop(token, None)
+        lease = self._waiter_leases.pop(token, None)
+        if lease is not None:
+            self.store.release_waiter(lease)
 
     def submit(self, review: ReviewRequest, diff_hash: str) -> tuple[str, CachedDecision | None]:
         """Add a review to the queue, or replay a cached decision if one exists.
@@ -147,7 +362,7 @@ class ReviewQueue:
             decided_at=None,
         )
         self._items[review_id] = item
-        self._client_events[review_id] = asyncio.Event()
+        self._client_events[review_id] = _DecisionEvent()
 
         self._publish(
             {
@@ -170,13 +385,17 @@ class ReviewQueue:
         item.decision = decision
         item.status = "decided"
         item.decided_at = time.time()
+        for token in self._pending_pushes.get(review_id, {}):
+            future = self._waiter_decisions[token]
+            if not future.done():
+                future.set_result(decision)
 
         # Only cache approvals. Replaying a deny on a re-push would block
         # legitimate retries: the user denied a specific push (often for a
         # reason that no longer applies, e.g. confusion about the diff
         # display) but might explicitly want to retry the same content.
         # Approvals are safe to replay; denies are user-hostile to replay.
-        if decision.decision == Decision.APPROVE:
+        if decision.decision == Decision.APPROVE and review_id not in self._workspace_ids:
             branch = _strip_refs_heads(item.review.push_info.local_ref)
             cache.store_decision(
                 item.diff_hash,
@@ -187,6 +406,7 @@ class ReviewQueue:
 
         event = self._client_events.get(review_id)
         if event is not None:
+            event.decision = decision
             event.set()
 
         self._publish(
@@ -197,7 +417,8 @@ class ReviewQueue:
             }
         )
 
-        self._schedule_reap(review_id)
+        if review_id not in self._workspace_ids:
+            self._schedule_reap(review_id)
         return True
 
     def mark_client_disconnected(self, review_id: str) -> None:
@@ -206,13 +427,13 @@ class ReviewQueue:
         if item is None:
             return
         if item.status != "pending":
-            # Already decided; don't downgrade the state.
             return
 
         item.status = "orphaned"
 
         self._publish({"event": "review_orphaned", "id": review_id})
-        self._schedule_reap(review_id)
+        if review_id not in self._workspace_ids:
+            self._schedule_reap(review_id)
 
     def cancel(self, review_id: str) -> bool:
         """Browser-initiated dismiss of a pending review.
@@ -222,6 +443,8 @@ class ReviewQueue:
         Returns False if the review is unknown or not pending.
         """
         item = self._items.get(review_id)
+        if review_id in self._workspace_ids:
+            return False
         if item is None or item.status != "pending":
             return False
 
@@ -235,31 +458,32 @@ class ReviewQueue:
         self._schedule_reap(review_id)
         return True
 
-    async def _reap(self, review_id: str) -> None:
-        """Remove a finalized item from the queue and notify browsers."""
+    def _remove(self, review_id: str) -> None:
+        """Remove an item from the queue and notify browsers."""
         self._items.pop(review_id, None)
         self._client_events.pop(review_id, None)
+        self._trusted_repos.pop(review_id, None)
         self._publish({"event": "review_removed", "id": review_id})
 
-    def _schedule_reap(self, review_id: str, delay: float = 3.0) -> None:
-        """Schedule ``_reap`` to run ``delay`` seconds from now.
+    async def _reap(self, review_id: str) -> None:
+        """Remove a finalized item from the queue and notify browsers."""
+        self._remove(review_id)
 
-        The default 3s matches the ``tabFade`` keyframe duration in
-        ``static/style.css``: the tab visually fades while the daemon
-        keeps the entry so SSE subscribers can still render the final
-        state, then both reach the end together. If you change one,
-        update the other.
-        """
+    def _schedule_reap(self, review_id: str, delay: float = 3.0) -> None:
+        """Schedule removal after subscribers can see the final state."""
         loop = asyncio.get_running_loop()
         loop.call_later(delay, lambda: asyncio.create_task(self._reap(review_id)))
 
-    async def wait_for_decision(self, review_id: str) -> ReviewDecision:
+    async def wait_for_decision(self, review_id: str, token: str | None = None) -> ReviewDecision:
         """Wait until ``decide`` is called for ``review_id`` and return the result.
 
         Raises ``KeyError`` if the review is unknown (already reaped, or never
         existed). Raises ``RuntimeError`` if the event fires without a decision
         being stored, which indicates a programming error.
         """
+        if token is not None:
+            return await asyncio.shield(self._waiter_decisions[token])
+
         if review_id not in self._client_events:
             raise KeyError(review_id)
 
@@ -268,12 +492,11 @@ class ReviewQueue:
             # Race: decision arrived before the SSE handler could subscribe.
             return item.decision
 
-        await self._client_events[review_id].wait()
-
-        item = self._items.get(review_id)
-        if item is None or item.decision is None:
+        event = self._client_events[review_id]
+        await event.wait()
+        if event.decision is None:
             raise RuntimeError(f"decision missing for {review_id}")
-        return item.decision
+        return event.decision
 
     def get_summaries(self) -> list[dict[str, Any]]:
         """Return summaries for the tab bar, sorted by submission time."""
@@ -315,6 +538,7 @@ class ReviewQueue:
     def _summary(self, item: ReviewQueueItem) -> dict[str, Any]:
         """Build the per-item summary dict used by the tab bar."""
         push = item.review.push_info
+        workspace = self.store.load(item.id) if item.id in self._workspace_ids else None
         return {
             "id": item.id,
             "branch": _strip_refs_heads(push.local_ref),
@@ -324,6 +548,10 @@ class ReviewQueue:
             "has_attention_flags": item.review.has_attention_flags,
             "is_force_push": push.is_force_push,
             "status": item.status,
+            "workspace": item.id in self._workspace_ids,
+            "decision": self.workspace_review(workspace)["decision"]
+            if workspace
+            else (item.decision.to_dict() if item.decision else None),
             "submitted_at": item.submitted_at,
         }
 
@@ -352,7 +580,12 @@ class DaemonServer:
             Route("/api/health", self._health),
             Route("/api/queue", self._list_queue, methods=["GET"]),
             Route("/api/queue", self._submit, methods=["POST"]),
+            Route("/api/workspaces/{id}", self._delete_workspace, methods=["DELETE"]),
             Route("/api/queue/{id}", self._get_review, methods=["GET"]),
+            Route("/api/queue/{id}/status", self._workspace_status, methods=["GET"]),
+            Route("/api/queue/{id}/refresh", self._workspace_refresh, methods=["POST"]),
+            Route("/api/queue/{id}/draft", self._workspace_draft, methods=["POST"]),
+            Route("/api/queue/{id}/reconcile", self._workspace_reconcile, methods=["POST"]),
             Route(
                 "/api/queue/{id}/decision",
                 self._client_decision_sse,
@@ -400,6 +633,14 @@ class DaemonServer:
                 return
             with contextlib.suppress(Exception):
                 cache.cleanup_stale_decisions()
+            with contextlib.suppress(Exception):
+                protected = {
+                    review_id for review_id, tokens in self.queue._pending_pushes.items() if tokens
+                }
+                for review_id in self.queue.store.cleanup(protected_ids=protected):
+                    await self.queue._reap(review_id)
+                    self.queue._workspace_ids.discard(review_id)
+                    self.queue._pending_pushes.pop(review_id, None)
 
     async def _cert_renewal_loop(self) -> None:
         """Check certificate renewal periodically. Runs for the daemon's life.
@@ -468,7 +709,18 @@ class DaemonServer:
         # an unrelated diff, replaying the cached APPROVE without review.
         diff_hash = compute_diff_hash(review.files, review.pr_description)
 
-        review_id, cached = self.queue.submit(review, diff_hash)
+        source = body.get("source")
+        if source and not _is_loopback(request.client.host if request.client else None):
+            return JSONResponse(
+                {"error": "workspace sources require a local client"}, status_code=403
+            )
+        waiter_token = None
+        if source:
+            review_id, cached, waiter_token = self.queue.submit_workspace(source, review)
+        else:
+            review_id, cached = self.queue.submit(review, diff_hash)
+            if cached is None and _is_loopback(request.client.host if request.client else None):
+                self.queue._trusted_repos[review_id] = review.push_info.repo_path or os.getcwd()
         if cached is not None:
             return JSONResponse(
                 {
@@ -480,16 +732,200 @@ class DaemonServer:
                 status_code=200,
             )
         return JSONResponse(
-            {"review_id": review_id, "cached": False},
+            {"review_id": review_id, "cached": False, "waiter_token": waiter_token},
             status_code=201,
         )
+
+    def _remove_missing_workspace(self, review_id: str) -> bool:
+        if self.queue._pending_pushes.get(review_id):
+            return False
+        with self.queue.store.missing_unleased(review_id) as missing:
+            if not missing:
+                return False
+            self.queue._workspace_ids.discard(review_id)
+            self.queue._pending_pushes.pop(review_id, None)
+            self.queue._remove(review_id)
+            return True
 
     async def _get_review(self, request: Request) -> Response:
         review_id = request.path_params["id"]
         item = self.queue.get_review(review_id)
         if item is None:
             return JSONResponse({"error": "not found"}, status_code=404)
+        if review_id in self.queue._workspace_ids:
+            workspace = self.queue.store.load(review_id)
+            if workspace is not None:
+                return JSONResponse(self.queue.workspace_review(workspace))
+            self._remove_missing_workspace(review_id)
+            return JSONResponse({"error": "workspace not found"}, status_code=404)
         return JSONResponse(item.review.to_dict())
+
+    async def _workspace_status(self, request: Request) -> Response:
+        review_id = request.path_params["id"]
+        if review_id not in self.queue._workspace_ids:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        try:
+            return JSONResponse(self.queue.store.status(review_id))
+        except KeyError:
+            self._remove_missing_workspace(review_id)
+            return JSONResponse({"error": "workspace not found"}, status_code=404)
+
+    async def _workspace_draft(self, request: Request) -> Response:
+        review_id = request.path_params["id"]
+        if review_id not in self.queue._workspace_ids:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        body = await _read_json_body(request)
+        if isinstance(body, Response):
+            return body
+        try:
+            draft = {
+                key: body[key] for key in ("comments", "overall", "descriptionComment", "ticks")
+            }
+            self.queue.store._validate_draft(body["expected_draft"])
+            version = body["expected_draft_version"]
+            if type(version) is not int or version < 0:
+                raise ValueError("Invalid draft version")
+            workspace = self.queue.store.save(
+                review_id,
+                draft,
+                body["snapshot_id"],
+                expected_draft=body["expected_draft"],
+                expected_draft_version=version,
+            )
+        except WorkspaceDraftConflict as exc:
+            return JSONResponse(
+                {
+                    "error": "draft_conflict",
+                    "draft": exc.draft,
+                    "draft_version": exc.draft_version,
+                },
+                status_code=409,
+            )
+        except WorkspaceConflict as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except (KeyError, TypeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        self.queue._publish(
+            {
+                "event": "draft_updated",
+                "id": review_id,
+                "snapshot_id": workspace["revision"],
+                "draft_version": workspace["draft_version"],
+            }
+        )
+        return JSONResponse({"status": "saved", "draft_version": workspace["draft_version"]})
+
+    async def _workspace_reconcile(self, request: Request) -> Response:
+        review_id = request.path_params["id"]
+        if review_id not in self.queue._workspace_ids:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        workspace = self.queue.store.load(review_id)
+        if workspace is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        body = await _read_json_body(request)
+        if isinstance(body, Response):
+            return body
+        try:
+            if body["snapshot_id"] != workspace["revision"]:
+                return JSONResponse({"error": "workspace snapshot changed"}, status_code=409)
+            old = ReviewRequest.from_dict(body["review"]).to_dict()
+            draft = body["draft"]
+            self.queue.store._validate_draft(draft)
+            reconciled = reconcile_draft(draft, old, workspace["review"])
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(
+            {**self.queue.workspace_review(workspace), "reconciled_draft": reconciled}
+        )
+
+    async def _workspace_refresh(self, request: Request) -> Response:
+        review_id = request.path_params["id"]
+        item = self.queue.get_review(review_id)
+        workspace = (
+            self.queue.store.load(review_id) if review_id in self.queue._workspace_ids else None
+        )
+        if item is None or workspace is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        try:
+            before = source_status(workspace["source"])
+            if not before["available"]:
+                return JSONResponse({"error": before["error"]}, status_code=409)
+            review = await asyncio.to_thread(
+                build_workspace_review, workspace["source"], item.review, before["current"]
+            )
+            latest = self.queue.store.load(review_id)
+            if latest is None or latest["revision"] != workspace["revision"]:
+                return JSONResponse({"error": "workspace changed during refresh"}, status_code=409)
+            workspace = self.queue.store.refresh(
+                review_id,
+                review,
+                source_revision=before["current"],
+                expected_revision=workspace["revision"],
+            )
+        except (WorkspaceConflict, OSError, subprocess.SubprocessError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        item.review = ReviewRequest.from_dict(workspace["review"])
+        item.diff_hash = compute_diff_hash(item.review.files, item.review.pr_description)
+        if item.status != "pending":
+            item.status = "pending"
+            item.decision = None
+            self.queue._reset_client_event(review_id)
+        self.queue._publish(
+            {"event": "review_updated", "id": review_id, "summary": self.queue._summary(item)}
+        )
+        return JSONResponse(self.queue.workspace_review(workspace))
+
+    def _workspace_decision(
+        self, review_id: str, decision: ReviewDecision, body: dict[str, Any]
+    ) -> Response | None:
+        if review_id not in self.queue._workspace_ids:
+            return None
+        item = self.queue.get_review(review_id)
+        assert item is not None
+        workspace = self.queue.store.load(review_id)
+        if workspace is None:
+            return JSONResponse({"error": "workspace not found"}, status_code=404)
+        if item.status == "decided":
+            return JSONResponse({"error": "already decided"}, status_code=409)
+        # The decision is bound to the workspace state under the store lock.
+        pending = [
+            expected
+            for token, expected in self.queue._pending_pushes.get(review_id, {}).items()
+            if expected is not None and not self.queue._waiter_decisions[token].done()
+        ]
+        try:
+            self.queue.store._validate_draft(body["expected_draft"])
+            version = body["expected_draft_version"]
+            if type(version) is not int or version < 0:
+                raise ValueError("Invalid draft version")
+            workspace = self.queue.store.set_decision(
+                review_id,
+                decision,
+                body["snapshot_id"],
+                pending,
+                expected_draft=body["expected_draft"],
+                expected_draft_version=version,
+            )
+        except WorkspaceDraftConflict as exc:
+            return JSONResponse(
+                {
+                    "error": "draft_conflict",
+                    "draft": exc.draft,
+                    "draft_version": exc.draft_version,
+                },
+                status_code=409,
+            )
+        except WorkspaceConflict as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except (KeyError, TypeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        item.review = ReviewRequest.from_dict(workspace["review"])
+        item.diff_hash = compute_diff_hash(item.review.files, item.review.pr_description)
+        if item.status != "pending":
+            item.status = "pending"
+            item.decision = None
+            self.queue._reset_client_event(review_id)
+        return None
 
     async def _approve(self, request: Request) -> Response:
         review_id = request.path_params["id"]
@@ -504,6 +940,19 @@ class DaemonServer:
             decision = ReviewDecision.from_approve_body(body)
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": f"malformed body: {exc}"}, status_code=400)
+        error = self._workspace_decision(review_id, decision, body)
+        if review_id not in self.queue._workspace_ids:
+            decision.bind_review(
+                item.review,
+                {key: True for key in decision.reviewed_hunks if isinstance(key, str)},
+                {
+                    "id": None,
+                    "base": item.review.push_info.remote_sha,
+                    "head": item.review.push_info.local_sha,
+                },
+            )
+        if error is not None:
+            return error
         if not self.queue.decide(review_id, decision):
             return JSONResponse({"error": "already decided"}, status_code=409)
         return JSONResponse({"status": "approved"})
@@ -521,6 +970,19 @@ class DaemonServer:
             decision = ReviewDecision.from_deny_body(body)
         except (KeyError, TypeError, ValueError) as exc:
             return JSONResponse({"error": f"malformed body: {exc}"}, status_code=400)
+        error = self._workspace_decision(review_id, decision, body)
+        if review_id not in self.queue._workspace_ids:
+            decision.bind_review(
+                item.review,
+                {key: True for key in decision.reviewed_hunks if isinstance(key, str)},
+                {
+                    "id": None,
+                    "base": item.review.push_info.remote_sha,
+                    "head": item.review.push_info.local_sha,
+                },
+            )
+        if error is not None:
+            return error
         if not self.queue.decide(review_id, decision):
             return JSONResponse({"error": "already decided"}, status_code=409)
         return JSONResponse({"status": "denied"})
@@ -531,6 +993,33 @@ class DaemonServer:
             return JSONResponse({"error": "not found or not pending"}, status_code=409)
         return JSONResponse({"status": "cancelled"})
 
+    async def _delete_workspace(self, request: Request) -> Response:
+        review_id = request.path_params["id"]
+        if review_id not in self.queue._workspace_ids:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if self.queue._pending_pushes.get(review_id):
+            return JSONResponse({"error": "workspace has active waiters"}, status_code=409)
+        try:
+            removed = self.queue.store.delete(review_id)
+        except WorkspaceInUse as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        if not removed:
+            if not self._remove_missing_workspace(review_id):
+                return JSONResponse(
+                    {"error": "workspace changed or has active waiters"}, status_code=409
+                )
+            return JSONResponse({"status": "removed"})
+        self.queue._workspace_ids.discard(review_id)
+        self.queue._pending_pushes.pop(review_id, None)
+        await self.queue._reap(review_id)
+        return JSONResponse({"status": "removed"})
+
+    def _trusted_repo(self, review_id: str) -> str | None:
+        if review_id in self.queue._workspace_ids:
+            workspace = self.queue.store.load(review_id)
+            return workspace["source"]["repo_path"] if workspace else None
+        return self.queue._trusted_repos.get(review_id)
+
     async def _get_context(self, request: Request) -> Response:
         review_id = request.path_params["id"]
         item = self.queue.get_review(review_id)
@@ -538,6 +1027,16 @@ class DaemonServer:
             return JSONResponse({"error": "not found"}, status_code=404)
         file_path = request.query_params.get("file", "")
         sha = request.query_params.get("sha", item.review.push_info.local_sha)
+        repo_path = self._trusted_repo(review_id)
+        if repo_path is None:
+            return JSONResponse({"error": "review repository is not trusted"}, status_code=403)
+        paths = {
+            path for commit in item.review.commits if commit.sha == sha for path in commit.files
+        }
+        if sha == item.review.push_info.local_sha:
+            paths.update(f.new_path for f in item.review.files)
+        if file_path not in paths:
+            return JSONResponse({"error": "file or revision not in review"}, status_code=404)
         try:
             start = int(request.query_params.get("start", "1"))
             count = int(request.query_params.get("count", "10"))
@@ -546,7 +1045,7 @@ class DaemonServer:
         count = min(max(1, count), 50)
         start = max(1, start)
         lines = get_file_context(
-            item.review.push_info.repo_path,
+            repo_path,
             sha,
             file_path,
             start,
@@ -559,26 +1058,38 @@ class DaemonServer:
         item = self.queue.get_review(review_id)
         if item is None:
             return JSONResponse({"error": "not found"}, status_code=404)
+        repo_path = self._trusted_repo(review_id)
+        if repo_path is None:
+            return JSONResponse({"error": "review repository is not trusted"}, status_code=403)
         sha = request.query_params.get("sha", "")
         if not sha:
             return JSONResponse({"error": "missing sha"}, status_code=400)
         valid_shas = {c.sha for c in item.review.commits}
         if sha not in valid_shas:
             return JSONResponse({"error": "unknown commit"}, status_code=404)
-        files = get_commit_diff(sha)
-        return JSONResponse(serialize_for_json([asdict(f) for f in files]))
+        try:
+            return JSONResponse(await asyncio.to_thread(workspace_commit_diff, repo_path, sha))
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=500)
 
     async def _client_decision_sse(self, request: Request) -> Response:
         review_id = request.path_params["id"]
         item = self.queue.get_review(review_id)
         if item is None:
             return JSONResponse({"error": "not found"}, status_code=404)
+        token = request.query_params.get("waiter")
+        if token:
+            if token not in self.queue._pending_pushes.get(review_id, {}):
+                return JSONResponse({"error": "push waiter expired"}, status_code=409)
+            if token in self.queue._connected_waiters:
+                return JSONResponse({"error": "push waiter already connected"}, status_code=409)
+            self.queue._connected_waiters.add(token)
 
         queue = self.queue
 
         async def stream() -> AsyncIterator[str]:
             decision_task: asyncio.Task[ReviewDecision] = asyncio.create_task(
-                queue.wait_for_decision(review_id)
+                queue.wait_for_decision(review_id, token)
             )
             try:
                 while True:
@@ -598,7 +1109,8 @@ class DaemonServer:
                     return
             except asyncio.CancelledError:
                 decision_task.cancel()
-                queue.mark_client_disconnected(review_id)
+                if not token and not queue._pending_pushes.get(review_id):
+                    queue.mark_client_disconnected(review_id)
                 raise
             except KeyError:
                 yield 'event: error\ndata: {"error": "review reaped"}\n\n'
@@ -606,6 +1118,12 @@ class DaemonServer:
                 # Item was cancelled via the /cancel endpoint: decision event
                 # was set but no decision was recorded.
                 yield 'event: error\ndata: {"error": "review cancelled"}\n\n'
+            finally:
+                if token:
+                    queue._connected_waiters.discard(token)
+                    queue._remove_waiter(review_id, token)
+                    if not queue._pending_pushes.get(review_id):
+                        queue.mark_client_disconnected(review_id)
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 

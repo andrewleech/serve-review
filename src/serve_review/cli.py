@@ -98,6 +98,7 @@ def main(
             port=port,
             standalone=standalone,
             pr_description=pr_description,
+            pr_description_file=pr_description_file.resolve() if pr_description_file else None,
         )
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -146,9 +147,8 @@ def hook_cmd(
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
-        # In hook mode, a crash must not block the push. Warn and allow.
-        click.echo(f"serve-review: crashed, allowing push: {exc}", err=True)
-        sys.exit(0)
+        click.echo(f"serve-review: review failed, blocking push: {exc}", err=True)
+        sys.exit(1)
 
 
 @main.command(
@@ -184,11 +184,16 @@ def claude_hook_cmd(
             port=port,
             standalone=standalone,
         )
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
+        click.echo("serve-review: review interrupted, blocking push", err=True)
+        sys.exit(2)
+    except SystemExit as exc:
+        if exc.code:
+            sys.exit(2)
         raise
     except Exception as exc:
-        click.echo(f"serve-review: crashed, allowing push: {exc}", err=True)
-        sys.exit(0)
+        click.echo(f"serve-review: review failed, blocking push: {exc}", err=True)
+        sys.exit(2)
 
 
 def _print_review_banner(host: str, port: int, review: ReviewRequest) -> None:
@@ -213,6 +218,7 @@ def _run_review(
     port: int,
     standalone: bool = False,
     pr_description: str | None = None,
+    pr_description_file: Path | None = None,
 ) -> None:
     from serve_review.cache import cache_age_human
     from serve_review.client import (
@@ -221,49 +227,117 @@ def _run_review(
         submit_review,
         wait_for_decision,
     )
-    from serve_review.git_ops import build_review_from_refs, build_review_request, parse_push_stdin
+    from serve_review.git_ops import (
+        build_review_from_refs,
+        build_review_request,
+        find_upstream_default,
+        parse_push_stdin,
+        run_git,
+    )
     from serve_review.models import compute_diff_hash
     from serve_review.server import format_decision_human, format_decision_json
 
     is_hook = mode in ("hook", "claude-hook")
 
     refresh_fn: Callable[[], ReviewRequest] | None = None
+    resolved_base = base
+    resolved_head = head
+    base_identity = None
     if mode == "hook":
-        # Git passes <remote-name> <remote-url> as positional args to pre-push hooks
+        from io import StringIO
+
+        # Git passes <remote-name> <remote-url> as positional args to pre-push hooks.
         remote_name = hook_args[0] if len(hook_args) > 0 else "origin"
         remote_url = hook_args[1] if len(hook_args) > 1 else ""
-        pushes = parse_push_stdin(sys.stdin, remote_name=remote_name, remote_url=remote_url)
+        push_input = sys.stdin.read()
+        if any(len(line.split()) != 4 for line in push_input.splitlines() if line.strip()):
+            raise ValueError("invalid pre-push input")
+        pushes = parse_push_stdin(
+            StringIO(push_input), remote_name=remote_name, remote_url=remote_url
+        )
+        if len(pushes) > 1:
+            raise ValueError("push contains multiple refs; push each ref separately for review")
         if not pushes:
             sys.exit(0)
         push_info = pushes[0]
         review = build_review_request(push_info)
+        resolved_base = find_upstream_default()
+        if resolved_base is None:
+            resolved_base = push_info.remote_sha
+            base_identity = f"push:{push_info.remote_name}:{push_info.remote_ref}"
+        resolved_head = (
+            push_info.local_ref
+            if push_info.local_ref.startswith("refs/heads/")
+            else push_info.local_sha
+        )
         refresh_fn = lambda: build_review_request(push_info)  # noqa: E731
     elif base is not None or head is not None:
         resolved_base = base or _find_default_branch()
         resolved_head = head or "HEAD"
+        if resolved_head == "HEAD":
+            import subprocess
+
+            try:
+                resolved_head = run_git("symbolic-ref", "--short", "HEAD")
+            except subprocess.CalledProcessError:
+                resolved_head = run_git("rev-parse", "HEAD")
         review = build_review_from_refs(resolved_base, resolved_head)
         refresh_fn = lambda: build_review_from_refs(resolved_base, resolved_head)  # noqa: E731
     else:
-        # mode == "manual" with no base, or mode == "claude-hook"
-        review = _build_default_review()
-        refresh_fn = _build_default_review
+        import subprocess
+
+        try:
+            resolved_head = run_git("symbolic-ref", "--short", "HEAD")
+        except subprocess.CalledProcessError:
+            click.echo("Not on a branch. Use --base and --head to specify refs.", err=True)
+            sys.exit(1)
+        resolved_base = _find_default_branch()
+        click.echo(f"Reviewing current branch against {resolved_base}", err=True)
+        review = build_review_from_refs(resolved_base, resolved_head)
+        refresh_fn = lambda: build_review_from_refs(resolved_base, resolved_head)  # noqa: E731
     review.pr_description = pr_description
     if refresh_fn is not None:
         original_refresh: Callable[[], ReviewRequest] = refresh_fn
 
         def refresh_review() -> ReviewRequest:
             refreshed = original_refresh()
-            refreshed.pr_description = pr_description
+            refreshed.pr_description = (
+                pr_description_file.read_text(encoding="utf-8")
+                if pr_description_file is not None
+                else pr_description
+            )
             return refreshed
 
         refresh_fn = refresh_review
 
+    source: dict[str, object] = {
+        "repo_path": review.push_info.repo_path,
+        "base": resolved_base,
+        "base_identity": base_identity,
+        "head": resolved_head,
+        "description_path": str(pr_description_file) if pr_description_file else None,
+        "description": pr_description,
+        "mode": mode,
+    }
+    from serve_review.daemon import build_workspace_review
+    from serve_review.workspace import source_status
+
+    status_source = {**source, "head": push_info.local_sha} if mode == "hook" else source
+    status = source_status(status_source)
+    if not status["available"]:
+        raise click.ClickException(f"cannot read review source: {status['error']}")
+    revision = dict(status["current"])
+    source["source_revision"] = revision
+    review = build_workspace_review(source, review, revision)
+
     if not review.commits and not review.files and pr_description is None:
+        if is_hook:
+            raise ValueError("push review has no commits or changes to verify")
         click.echo("Nothing to review: no commits, changes, or PR description.", err=True)
         sys.exit(0)
 
     if standalone:
-        decision = _run_standalone(review, host, port, refresh_fn, is_hook)
+        decision = _run_standalone(review, host, port, refresh_fn, source)
     else:
         # Track whether the daemon was successfully reached. If we already
         # spawned/connected to a daemon and a later step (submit/wait) fails,
@@ -274,7 +348,7 @@ def _run_review(
             ensure_daemon(host, port)
             daemon_ready = True
             diff_hash = compute_diff_hash(review.files, review.pr_description)
-            review_id, cached_decision, cached_at = submit_review(port, review, diff_hash)
+            review_id, cached_decision, cached_at = submit_review(port, review, diff_hash, source)
             if cached_decision is not None:
                 age = cache_age_human(cached_at) if cached_at else "unknown age"
                 click.echo(
@@ -291,19 +365,18 @@ def _run_review(
                 # mid-flight. Standalone on the same port would collide; just
                 # report the error.
                 click.echo(f"serve-review: daemon error: {exc}", err=True)
-                if is_hook:
-                    sys.exit(0)
                 sys.exit(1)
             click.echo(
                 f"serve-review: daemon unavailable ({exc}), using standalone mode",
                 err=True,
             )
-            decision = _run_standalone(review, host, port, refresh_fn, is_hook)
+            decision = _run_standalone(review, host, port, refresh_fn, source, fallback=True)
 
     click.echo(format_decision_human(decision), err=True)
+    if mode != "claude-hook":
+        click.echo(format_decision_json(decision))
 
     if decision.decision == Decision.DENY:
-        click.echo(format_decision_json(decision))
         sys.exit(1)
 
 
@@ -311,60 +384,41 @@ def _run_standalone(
     review: ReviewRequest,
     host: str,
     port: int,
-    refresh_fn: object,
-    is_hook: bool,
+    refresh_fn: Callable[[], ReviewRequest] | None,
+    source: dict[str, object] | None = None,
+    *,
+    fallback: bool = False,
 ) -> ReviewDecision:
     """Run the standalone server fallback. Returns the ReviewDecision.
 
-    If ``port`` is already bound (most likely by something unrelated, since
-    callers only invoke standalone when the daemon path failed), pick a free
-    ephemeral port instead of failing twice.
-
-    Approvals are written to the decision cache so a subsequent push of the
-    same diff content gets a cache hit and skips the review prompt.
+    Fallbacks and the default standalone port use an ephemeral port so they
+    do not prevent the daemon from starting.
     """
-    from serve_review.models import compute_diff_hash
     from serve_review.server import run_server
 
-    actual_port = _resolve_standalone_port(host, port)
+    actual_port = _resolve_standalone_port(host, port, ephemeral=fallback or port == DEFAULT_PORT)
     _print_review_banner(host, actual_port, review)
     try:
         decision = asyncio.run(
-            run_server(review, port=actual_port, host=host, refresh_fn=refresh_fn)  # type: ignore[arg-type]
+            run_server(review, port=actual_port, host=host, refresh_fn=refresh_fn, source=source)
         )
     except OSError as exc:
         click.echo(str(exc), err=True)
-        if is_hook:
-            sys.exit(0)
         sys.exit(1)
-
-    if decision.decision == Decision.APPROVE:
-        from serve_review import cache as _cache
-        from serve_review.daemon import _strip_refs_heads
-
-        diff_hash = compute_diff_hash(review.files, review.pr_description)
-        branch = _strip_refs_heads(review.push_info.local_ref)
-        _cache.store_decision(
-            diff_hash,
-            decision,
-            branch=branch,
-            remote=review.push_info.remote_name,
-        )
 
     return decision
 
 
-def _resolve_standalone_port(host: str, preferred: int) -> int:
-    """Return ``preferred`` if free; otherwise an OS-assigned ephemeral port.
-
-    Avoids the double-failure where the daemon path failed because the port
-    is taken and the standalone retry then trips the same bind error.
-    """
+def _resolve_standalone_port(host: str, preferred: int, *, ephemeral: bool = False) -> int:
+    """Choose a free port, using an ephemeral port when requested or needed."""
     import socket
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
+        if ephemeral:
+            sock.bind((host, 0))
+            return int(sock.getsockname()[1])
         try:
             sock.bind((host, preferred))
             return preferred
@@ -679,11 +733,11 @@ def install_skill() -> None:
 
     skill_src = importlib.resources.files("serve_review").joinpath("skill")
     home = Path.home()
-    destinations = [
+    config_destinations = [
         (home / ".claude", home / ".claude" / "skills" / "serve-review"),
         (home / ".omp", home / ".omp" / "agent" / "skills" / "serve-review"),
     ]
-    destinations = [dest for config_home, dest in destinations if config_home.is_dir()]
+    destinations = [dest for config_home, dest in config_destinations if config_home.is_dir()]
     if not destinations:
         destinations = [home / ".claude" / "skills" / "serve-review"]
 
@@ -695,23 +749,6 @@ def install_skill() -> None:
             dest_file.write_bytes(item.read_bytes())
 
         click.echo(f"Installed serve-review skill to {dest}")
-
-
-def _build_default_review() -> ReviewRequest:
-    """Build a review of the current branch vs its fork point from the default branch."""
-    import subprocess
-
-    from serve_review.git_ops import build_review_from_refs, run_git
-
-    try:
-        run_git("symbolic-ref", "--short", "HEAD")
-    except subprocess.CalledProcessError:
-        click.echo("Not on a branch. Use --base and --head to specify refs.", err=True)
-        sys.exit(1)
-
-    base = _find_default_branch()
-    click.echo(f"Reviewing current branch against {base}", err=True)
-    return build_review_from_refs(base, "HEAD")
 
 
 def _find_default_branch() -> str:

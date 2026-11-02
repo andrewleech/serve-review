@@ -148,10 +148,23 @@ def test_description_only_review_is_not_skipped(
     sample_review.files.clear()
     captured: dict[str, object] = {}
 
-    monkeypatch.setattr(cli, "_build_default_review", lambda: sample_review)
+    monkeypatch.setattr(cli, "_find_default_branch", lambda: "main")
+    monkeypatch.setattr("serve_review.git_ops.run_git", lambda *args: "feature")
+    monkeypatch.setattr(
+        "serve_review.git_ops.build_review_from_refs", lambda base, head: sample_review
+    )
+    revision = {"base": "b" * 40, "head": "a" * 40, "description": None}
+    monkeypatch.setattr(
+        "serve_review.workspace.source_status",
+        lambda source: {"available": True, "current": revision},
+    )
+    monkeypatch.setattr(
+        "serve_review.daemon.build_workspace_review", lambda source, review, revision: review
+    )
 
-    def run_standalone(review, host, port, refresh_fn, is_hook):
+    def run_standalone(review, host, port, refresh_fn, source):
         captured["review"] = review
+        captured["source"] = source
         return ReviewDecision(decision=Decision.APPROVE)
 
     monkeypatch.setattr(cli, "_run_standalone", run_standalone)
@@ -168,6 +181,230 @@ def test_description_only_review_is_not_skipped(
 
     assert captured["review"] is sample_review
     assert sample_review.pr_description == "Description only"
+    assert captured["source"]["description"] == "Description only"
+    assert captured["source"]["source_revision"] == revision
+
+
+@pytest.mark.parametrize(
+    ("port", "fallback", "ephemeral"),
+    [(8567, False, True), (9000, True, True), (9000, False, False)],
+)
+def test_standalone_keeps_daemon_port_available(
+    sample_review: ReviewRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    port: int,
+    fallback: bool,
+    ephemeral: bool,
+) -> None:
+    from serve_review.models import Decision, ReviewDecision
+
+    selected = {}
+
+    def resolve(host, preferred, *, ephemeral):
+        selected.update(host=host, preferred=preferred, ephemeral=ephemeral)
+        return 54321
+
+    async def run_server(review, *, host, port, refresh_fn, source):
+        selected["actual_port"] = port
+        return ReviewDecision(decision=Decision.APPROVE)
+
+    monkeypatch.setattr(cli, "_resolve_standalone_port", resolve)
+    monkeypatch.setattr(cli, "_print_review_banner", lambda *args: None)
+    monkeypatch.setattr("serve_review.server.run_server", run_server)
+    decision = cli._run_standalone(sample_review, "127.0.0.1", port, None, fallback=fallback)
+    assert decision.decision == Decision.APPROVE
+    assert selected == {
+        "host": "127.0.0.1",
+        "preferred": port,
+        "ephemeral": ephemeral,
+        "actual_port": 54321,
+    }
+
+
+def test_new_branch_without_default_remote_is_reviewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from serve_review.models import Decision, ReviewDecision
+    from tests.test_git_ops import _commit, _git, _init_repo
+
+    repo = _init_repo(tmp_path)
+    sha = _commit(repo, "new.txt", "new content\n", "new file")
+    _git(repo, "remote", "add", "origin", str(tmp_path / "remote"))
+    monkeypatch.chdir(repo)
+    captured = {}
+
+    def review_standalone(review, host, port, refresh_fn, source):
+        captured["review"] = review
+        captured["source"] = source
+        return ReviewDecision(decision=Decision.APPROVE)
+
+    monkeypatch.setattr(cli, "_run_standalone", review_standalone)
+    result = CliRunner().invoke(
+        cli.main,
+        ["hook", "--standalone", "origin", str(tmp_path / "remote")],
+        input=f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["source"]["base"] == "0" * 40
+    assert captured["review"].commits
+    assert any(file.new_path == "new.txt" for file in captured["review"].files)
+
+
+def test_hook_pushes_without_default_remote_reuse_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from serve_review.models import Decision, ReviewDecision
+    from serve_review.workspace import WorkspaceStore
+    from tests.test_git_ops import _commit, _git, _init_repo
+
+    repo = _init_repo(tmp_path)
+    first_base = _git(repo, "rev-parse", "HEAD")
+    first_head = _commit(repo, "first.txt", "first\n", "first")
+    _git(repo, "remote", "add", "origin", str(tmp_path / "remote"))
+    monkeypatch.chdir(repo)
+    store = WorkspaceStore(tmp_path / "workspaces")
+    states = []
+    sources = []
+
+    def review_standalone(review, host, port, refresh_fn, source):
+        sources.append(source)
+        states.append(store.open(source, review, source["source_revision"]))
+        return ReviewDecision(decision=Decision.APPROVE)
+
+    monkeypatch.setattr(cli, "_run_standalone", review_standalone)
+    args = ["hook", "--standalone", "origin", str(tmp_path / "remote")]
+    result = CliRunner().invoke(
+        cli.main, args, input=f"refs/heads/main {first_head} refs/heads/main {first_base}\n"
+    )
+    assert result.exit_code == 0, result.output
+
+    second_head = _commit(repo, "second.txt", "second\n", "second")
+    result = CliRunner().invoke(
+        cli.main, args, input=f"refs/heads/main {second_head} refs/heads/main {first_head}\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert sources[0]["source_revision"]["base"] == first_base
+    assert sources[1]["source_revision"]["base"] == first_head
+    assert sources[0]["source_revision"]["head"] == first_head
+    assert sources[1]["source_revision"]["head"] == second_head
+    assert states[0]["id"] == states[1]["id"]
+
+
+def test_hook_annotated_tag_snapshot_uses_peeled_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from serve_review.models import Decision, ReviewDecision
+    from tests.test_git_ops import _commit, _git, _init_repo
+
+    repo = _init_repo(tmp_path)
+    commit = _commit(repo, "tagged.txt", "tagged\n", "tagged")
+    _git(repo, "tag", "-a", "v1", "-m", "version 1")
+    tag_object = _git(repo, "rev-parse", "refs/tags/v1")
+    assert tag_object != commit
+    _git(repo, "remote", "add", "origin", str(tmp_path / "remote"))
+    monkeypatch.chdir(repo)
+    captured = {}
+
+    def review_standalone(review, host, port, refresh_fn, source):
+        captured["review"] = review
+        captured["source"] = source
+        return ReviewDecision(decision=Decision.APPROVE)
+
+    monkeypatch.setattr(cli, "_run_standalone", review_standalone)
+    result = CliRunner().invoke(
+        cli.main,
+        ["hook", "--standalone", "origin", str(tmp_path / "remote")],
+        input=f"refs/tags/v1 {tag_object} refs/tags/v1 {'0' * 40}\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert captured["source"]["source_revision"]["head"] == commit
+    assert captured["review"].push_info.local_sha == commit
+    assert any(file.new_path == "tagged.txt" for file in captured["review"].files)
+
+
+@pytest.mark.parametrize(("command", "expected"), [("hook", 1), ("claude-hook", 2)])
+def test_hook_failures_block_push(
+    monkeypatch: pytest.MonkeyPatch, command: str, expected: int
+) -> None:
+    def fail(**kwargs):
+        raise RuntimeError("collection failed")
+
+    monkeypatch.setattr(cli, "_run_review", fail)
+    result = CliRunner().invoke(cli.main, [command])
+    assert result.exit_code == expected
+    assert "blocking push" in result.stderr
+
+
+def test_multi_ref_push_is_blocked_before_review() -> None:
+    line = f"refs/heads/main {'a' * 40} refs/heads/main {'0' * 40}\n"
+    result = CliRunner().invoke(cli.main, ["hook"], input=line * 2)
+    assert result.exit_code == 1
+    assert "multiple refs" in result.stderr
+
+
+@pytest.mark.parametrize(("verdict", "exit_code"), [("approve", 0), ("deny", 2)])
+def test_claude_hook_decision_does_not_grant_bash_permission(
+    sample_review: ReviewRequest, monkeypatch: pytest.MonkeyPatch, verdict: str, exit_code: int
+) -> None:
+    from serve_review.models import Decision, ReviewDecision
+
+    monkeypatch.setattr(cli, "_find_default_branch", lambda: "main")
+    monkeypatch.setattr("serve_review.git_ops.run_git", lambda *args: "feature")
+    monkeypatch.setattr("serve_review.git_ops.build_review_from_refs", lambda *_: sample_review)
+    revision = {"base": "b" * 40, "head": "a" * 40, "description": None}
+    monkeypatch.setattr(
+        "serve_review.workspace.source_status",
+        lambda source: {"available": True, "current": revision},
+    )
+    monkeypatch.setattr(
+        "serve_review.daemon.build_workspace_review", lambda source, review, revision: review
+    )
+    monkeypatch.setattr(
+        cli, "_run_standalone", lambda *args: ReviewDecision(decision=Decision(verdict))
+    )
+    result = CliRunner().invoke(cli.main, ["claude-hook", "--standalone"])
+    assert result.exit_code == exit_code
+    assert result.stdout == ""
+    assert ("APPROVED" if verdict == "approve" else "CHANGES REQUESTED") in result.stderr
+
+
+def test_claude_hook_blocks_empty_push_review(
+    sample_review: ReviewRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample_review.commits.clear()
+    sample_review.files.clear()
+    monkeypatch.setattr(cli, "_find_default_branch", lambda: "main")
+    monkeypatch.setattr("serve_review.git_ops.run_git", lambda *args: "feature")
+    monkeypatch.setattr("serve_review.git_ops.build_review_from_refs", lambda *_: sample_review)
+    monkeypatch.setattr(
+        "serve_review.workspace.source_status",
+        lambda source: {
+            "available": True,
+            "current": {"base": "b" * 40, "head": "a" * 40, "description": None},
+        },
+    )
+    monkeypatch.setattr(
+        "serve_review.daemon.build_workspace_review", lambda source, review, revision: review
+    )
+    result = CliRunner().invoke(cli.main, ["claude-hook", "--standalone"])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "no commits or changes to verify" in result.stderr
+
+
+@pytest.mark.parametrize(("args", "exit_code"), [([], 1), (["claude-hook"], 2)])
+def test_detached_head_reports_error_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], exit_code: int
+) -> None:
+    from tests.test_git_ops import _git, _init_repo
+
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "--detach", "-q")
+    monkeypatch.chdir(repo)
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == exit_code
+    assert "Not on a branch. Use --base and --head to specify refs." in result.stderr
+    assert "Traceback" not in result.output
 
 
 class TestDaemonStatus:

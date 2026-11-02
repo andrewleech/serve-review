@@ -108,6 +108,7 @@ class ReviewRequest:
     files: list[FileDiff]
     has_attention_flags: bool = False
     pr_description: str | None = None
+    diff_base: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = cast("dict[str, Any]", serialize_for_json(asdict(self)))
@@ -129,6 +130,7 @@ class ReviewRequest:
             files=[_file_diff_from_dict(f) for f in data.get("files", [])],
             has_attention_flags=data.get("has_attention_flags", False),
             pr_description=data.get("pr_description"),
+            diff_base=data.get("diff_base"),
         )
 
 
@@ -138,6 +140,7 @@ class ReviewComment:
     file: str | None = None
     line: int | None = None
     section: str | None = None
+    outdated: bool = False
 
 
 @dataclass
@@ -145,12 +148,53 @@ class ReviewDecision:
     decision: Decision
     comments: list[ReviewComment] = field(default_factory=list)
     overall_comment: str = ""
+    reviewed_hunks: list[str] = field(default_factory=list)
+    snapshot: dict[str, Any] | None = None
+    hunks: list[dict[str, Any]] = field(default_factory=list)
+
+    def bind_review(
+        self,
+        review: ReviewRequest,
+        ticks: dict[str, bool],
+        snapshot: dict[str, Any],
+    ) -> None:
+        """Attach the reviewed snapshot and hunk states from server-held data."""
+        self.snapshot = dict(snapshot)
+        self.snapshot["diff_base"] = review.diff_base
+        self.reviewed_hunks = []
+        self.hunks = []
+        for file_index, file in enumerate(review.files):
+            for hunk_index, hunk in enumerate(file.hunks):
+                key = f"{file_index}:{hunk_index}"
+                reviewed = ticks.get(key) is True
+                if reviewed:
+                    self.reviewed_hunks.append(key)
+                self.hunks.append(
+                    {
+                        "key": key,
+                        "old_path": file.old_path,
+                        "new_path": file.new_path,
+                        "header": hunk.header,
+                        "lines": [
+                            {
+                                "line_type": line.line_type,
+                                "content": line.content,
+                                "old_line_no": line.old_line_no,
+                                "new_line_no": line.new_line_no,
+                            }
+                            for line in hunk.lines
+                        ],
+                        "reviewed": reviewed,
+                    }
+                )
 
     def to_dict(self) -> dict[str, Any]:
         data = cast("dict[str, Any]", serialize_for_json(asdict(self)))
         for comment in data["comments"]:
             if comment["section"] is None:
                 del comment["section"]
+            if not comment["outdated"]:
+                del comment["outdated"]
         return data
 
     @classmethod
@@ -158,12 +202,16 @@ class ReviewDecision:
         return cls(
             decision=Decision(data["decision"]),
             overall_comment=data.get("overall_comment", ""),
+            reviewed_hunks=list(data.get("reviewed_hunks", [])),
+            snapshot=data.get("snapshot"),
+            hunks=list(data.get("hunks", [])),
             comments=[
                 ReviewComment(
                     body=c["body"],
                     file=c.get("file"),
                     line=c.get("line"),
                     section=c.get("section"),
+                    outdated=c.get("outdated", False),
                 )
                 for c in data.get("comments", [])
             ],
@@ -175,12 +223,14 @@ class ReviewDecision:
         return cls(
             decision=Decision.APPROVE,
             overall_comment=body.get("overall_comment", ""),
+            reviewed_hunks=list(body.get("reviewed_hunks", [])),
             comments=[
                 ReviewComment(
                     body=c["body"],
                     file=c.get("file"),
                     line=c.get("line"),
                     section=c.get("section"),
+                    outdated=c.get("outdated", False),
                 )
                 for c in body.get("comments", [])
             ],
@@ -192,12 +242,14 @@ class ReviewDecision:
         return cls(
             decision=Decision.DENY,
             overall_comment=body.get("overall_comment", ""),
+            reviewed_hunks=list(body.get("reviewed_hunks", [])),
             comments=[
                 ReviewComment(
                     body=c["body"],
                     file=c.get("file"),
                     line=c.get("line"),
                     section=c.get("section"),
+                    outdated=c.get("outdated", False),
                 )
                 for c in body.get("comments", [])
             ],
