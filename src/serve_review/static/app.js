@@ -1465,12 +1465,26 @@
 
         tr.appendChild(contentTd);
 
-        // Click handler for comments
+        // Click handler for comments. The browser clears the selection on
+        // mousedown, so snapshot it there and restore it after the form opens.
+        let savedRanges = [];
+        tr.addEventListener('mousedown', function () {
+            const sel = window.getSelection();
+            savedRanges = [];
+            for (let i = 0; i < sel.rangeCount; i++) savedRanges.push(sel.getRangeAt(i).cloneRange());
+        });
         tr.addEventListener('click', function (e) {
             if (e.target.closest('.comment-form') || e.target.closest('.existing-comment')) return;
             // Don't open the form if the user just finished selecting text.
             if (window.getSelection && window.getSelection().toString()) return;
+            const ranges = savedRanges;
+            savedRanges = [];
             openCommentForm(file.new_path, lineNo, tr);
+            if (ranges.some(function (r) { return !r.collapsed; })) {
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                ranges.forEach(function (r) { sel.addRange(r); });
+            }
         });
 
         return tr;
