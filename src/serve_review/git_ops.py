@@ -247,10 +247,7 @@ def get_diff(base_sha: str, head_sha: str) -> list[FileDiff]:
                 is_new=patched_file.is_added_file,
                 is_deleted=patched_file.is_removed_file,
                 is_rename=bool(
-                    source
-                    and target
-                    and "/dev/null" not in (source, target)
-                    and source != target
+                    source and target and "/dev/null" not in (source, target) and source != target
                 ),
                 hunks=hunks,
                 language=guess_language(display_path),
@@ -392,10 +389,7 @@ def get_commit_diff(sha: str) -> list[FileDiff]:
                 is_new=patched_file.is_added_file,
                 is_deleted=patched_file.is_removed_file,
                 is_rename=bool(
-                    source
-                    and target
-                    and "/dev/null" not in (source, target)
-                    and source != target
+                    source and target and "/dev/null" not in (source, target) and source != target
                 ),
                 hunks=hunks,
                 language=guess_language(display_path),
