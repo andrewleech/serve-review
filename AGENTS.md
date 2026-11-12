@@ -2,6 +2,14 @@
 
 serve-review is a git pre-push hook. It pauses `git push`, serves the diff in a web UI, and blocks until the developer approves or denies. A denial returns structured JSON feedback to the agent. Python package in `src/serve_review/`, tests in `tests/`.
 
+## Setup
+
+The repo has a `.pre-commit-config.yaml` (ruff and ruff-format). It is not active until installed in each clone, so run once after cloning:
+
+```bash
+uv run pre-commit install
+```
+
 ## Before pushing
 
 Run the checks that CI runs, and fix any failure first:
