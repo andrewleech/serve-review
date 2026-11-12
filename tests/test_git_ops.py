@@ -19,6 +19,7 @@ from serve_review.git_ops import (
     build_review_from_refs,
     build_review_request,
     find_upstream_default,
+    get_diff,
 )
 from serve_review.models import PushInfo
 
@@ -52,6 +53,29 @@ def _commit(repo: Path, filename: str, content: str, message: str) -> str:
     _git(repo, "add", filename)
     _git(repo, "commit", "-q", "-m", message)
     return _git(repo, "rev-parse", "HEAD")
+
+
+class TestRenameFlag:
+    def test_only_real_renames_are_flagged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = _init_repo(tmp_path)
+        body = "".join(f"line {i}\n" for i in range(30))
+        _commit(repo, "keep.txt", body, "add keep")
+        _commit(repo, "old.txt", body, "add old")
+        base = _git(repo, "rev-parse", "HEAD")
+        (repo / "keep.txt").write_text(body + "changed\n")
+        (repo / "added.txt").write_text("a\n")
+        _git(repo, "mv", "old.txt", "new.txt")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "edit, add and rename")
+        head = _git(repo, "rev-parse", "HEAD")
+        monkeypatch.chdir(repo)
+
+        files = {f.new_path: f for f in get_diff(base, head)}
+        assert files["keep.txt"].is_rename is False
+        assert files["added.txt"].is_rename is False
+        assert files["new.txt"].is_rename is True
 
 
 class TestFindUpstreamDefault:
