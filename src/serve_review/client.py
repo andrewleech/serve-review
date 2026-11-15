@@ -34,6 +34,22 @@ from serve_review.models import (
 )
 
 
+class ReviewCancelled(Exception):
+    """Raised when the review was closed in the browser without a decision.
+
+    Deliberately not a ``DaemonError``: the CLI must not fall back to standalone
+    mode or report a protocol failure, and the outcome is neither approve nor deny.
+    """
+
+
+def _is_cancelled_event(data_str: str) -> bool:
+    try:
+        payload = json.loads(data_str)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and payload.get("error") == "review cancelled"
+
+
 class DaemonError(Exception):
     """Raised when the daemon is unreachable or the protocol fails.
 
@@ -304,6 +320,8 @@ def wait_for_decision(port: int, review_id: str) -> ReviewDecision:
                     except (json.JSONDecodeError, KeyError, ValueError) as exc:
                         raise DaemonError(f"malformed decision payload: {exc}") from exc
                 if current_event == "error":
+                    if _is_cancelled_event(data_str):
+                        raise ReviewCancelled("review cancelled")
                     raise DaemonError(f"daemon error: {data_str}")
             elif line == "":
                 current_event = None

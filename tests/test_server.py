@@ -498,38 +498,18 @@ async def test_reconcile_changed_snapshot_preserves_local_draft(
     assert (await client.get("/api/review")).json()["draft"] == merged["reconciled_draft"]
 
 
-async def test_delete_rejects_pending_then_removes_decided_workspace(
-    client: AsyncClient, server: ReviewServer
-) -> None:
-    review = (await client.get("/api/review")).json()
+async def test_delete_cancels_pending_waiter(client: AsyncClient, server: ReviewServer) -> None:
     waiting = asyncio.create_task(server.wait_for_decision())
     await asyncio.sleep(0)
-    try:
-        assert not waiting.done()
-        response = await client.delete("/api/workspace")
-        assert response.status_code == 409
-        assert server._store.load(server._workspace["id"]) is not None
-        response = await client.post(
-            "/api/review/deny",
-            json={
-                "snapshot_id": review["snapshot_id"],
-                "expected_draft": review["draft"],
-                "expected_draft_version": review["draft_version"],
-            },
-        )
-        assert response.status_code == 200
-        assert (await asyncio.wait_for(waiting, 1)).decision == Decision.DENY
-        response = await client.delete("/api/workspace")
-        assert response.status_code == 200
-        assert response.json() == {"status": "removed"}
-        assert server._store.load(server._workspace["id"]) is None
-        assert (await client.get("/api/review")).status_code == 404
-        assert (await client.get("/api/status")).status_code == 404
-    finally:
-        if not waiting.done():
-            waiting.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await waiting
+    assert not waiting.done()
+    response = await client.delete("/api/workspace")
+    assert response.status_code == 200
+    assert response.json() == {"status": "removed"}
+    assert server._store.load(server._workspace["id"]) is None
+    with pytest.raises(OSError, match="review cancelled"):
+        await asyncio.wait_for(waiting, 1)
+    assert server.decision is None
+    assert (await client.get("/api/review")).status_code == 404
 
 
 @pytest.mark.parametrize(

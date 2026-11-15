@@ -614,9 +614,9 @@ class TestOrphan:
             if daemon.queue.get_review(review_id) is None:
                 break
             await asyncio.sleep(0.1)
-        assert daemon.queue.get_review(review_id) is None, (
-            f"review {review_id} not reaped after orphan; original delay {original_reap_delay}s"
-        )
+        assert (
+            daemon.queue.get_review(review_id) is None
+        ), f"review {review_id} not reaped after orphan; original delay {original_reap_delay}s"
 
 
 class TestConcurrentReviews:
@@ -1235,13 +1235,15 @@ class TestWorkspaceEndpoints:
         assert summary["decision"] is None
 
     @pytest.mark.parametrize("mode", ["manual", "hook"])
-    async def test_delete_rejects_active_waiter(
+    @pytest.mark.parametrize("connected", [False, True])
+    async def test_delete_cancels_active_waiter(
         self,
         client: AsyncClient,
         daemon: DaemonServer,
         sample_review: ReviewRequest,
         source_state: tuple[dict, dict],
         mode: str,
+        connected: bool,
     ) -> None:
         source = {**source_state[0], "mode": mode}
         submission = (
@@ -1251,12 +1253,19 @@ class TestWorkspaceEndpoints:
         ).json()
         review_id = submission["review_id"]
         token = submission["waiter_token"]
-        events = daemon.queue.subscribe_browser()
+        future = daemon.queue._waiter_decisions[token]
+        if connected:
+            daemon.queue._connected_waiters.add(token)
         response = await client.delete(f"/api/workspaces/{review_id}")
-        assert response.status_code == 409
-        assert daemon.queue.store.load(review_id) is not None
-        assert not daemon.queue._waiter_decisions[token].done()
-        assert events.empty()
+        assert response.status_code == 200
+        assert daemon.queue.store.load(review_id) is None
+        assert not daemon.queue._pending_pushes.get(review_id)
+        if connected:
+            # The decision stream still owns the future and reports the cancellation.
+            with pytest.raises(RuntimeError, match="review cancelled"):
+                future.result()
+        else:
+            assert token not in daemon.queue._waiter_decisions
 
     async def test_delete_rejects_external_waiter_lease(
         self,

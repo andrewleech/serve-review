@@ -435,6 +435,25 @@ class ReviewQueue:
         if review_id not in self._workspace_ids:
             self._schedule_reap(review_id)
 
+    def cancel_waiters(self, review_id: str) -> None:
+        """Cancel every push waiting on a workspace and release its lease.
+
+        Connected waiters get a "review cancelled" error from their decision
+        stream, which cleans up its own future. Unconnected waiters are dropped.
+        """
+        for token in list(self._pending_pushes.get(review_id, {})):
+            future = self._waiter_decisions.get(token)
+            if future is not None and not future.done():
+                future.set_exception(RuntimeError("review cancelled"))
+                future.exception()
+            if token in self._connected_waiters:
+                self._pending_pushes[review_id].pop(token, None)
+                lease = self._waiter_leases.pop(token, None)
+                if lease is not None:
+                    self.store.release_waiter(lease)
+            else:
+                self._remove_waiter(review_id, token)
+
     def cancel(self, review_id: str) -> bool:
         """Browser-initiated dismiss of a pending review.
 
@@ -1002,8 +1021,7 @@ class DaemonServer:
         review_id = request.path_params["id"]
         if review_id not in self.queue._workspace_ids:
             return JSONResponse({"error": "not found"}, status_code=404)
-        if self.queue._pending_pushes.get(review_id):
-            return JSONResponse({"error": "workspace has active waiters"}, status_code=409)
+        self.queue.cancel_waiters(review_id)
         try:
             removed = self.queue.store.delete(review_id)
         except WorkspaceInUse as exc:

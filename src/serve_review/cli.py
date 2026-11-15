@@ -223,6 +223,7 @@ def _run_review(
     from serve_review.cache import cache_age_human
     from serve_review.client import (
         DaemonError,
+        ReviewCancelled,
         ensure_daemon,
         submit_review,
         wait_for_decision,
@@ -359,6 +360,9 @@ def _run_review(
             else:
                 _print_review_banner(host, port, review)
                 decision = wait_for_decision(port, review_id)
+        except ReviewCancelled:
+            click.echo("serve-review: review cancelled in the browser; push blocked", err=True)
+            sys.exit(1)
         except DaemonError as exc:
             if daemon_ready:
                 # Daemon was healthy when we started but the protocol failed

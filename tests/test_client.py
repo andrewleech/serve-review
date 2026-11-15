@@ -15,6 +15,7 @@ import pytest
 from serve_review import cache, client
 from serve_review.client import (
     DaemonError,
+    ReviewCancelled,
     daemon_is_running,
     ensure_daemon,
     kill_daemon,
@@ -233,6 +234,25 @@ class TestWaitForDecision:
         monkeypatch.setattr(client.urllib.request, "urlopen", fake_urlopen)
 
         with pytest.raises(DaemonError, match="daemon error"):
+            wait_for_decision(8567, "fake-id")
+
+    def test_sse_cancelled_event_raises_review_cancelled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_lines = [b"event: error\n", b'data: {"error": "review cancelled"}\n', b"\n"]
+
+        class FakeResponse:
+            def __iter__(self):  # type: ignore[no-untyped-def]
+                return iter(fake_lines)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(
+            client.urllib.request, "urlopen", lambda req, timeout=None: FakeResponse()
+        )
+
+        with pytest.raises(ReviewCancelled):
             wait_for_decision(8567, "fake-id")
 
 

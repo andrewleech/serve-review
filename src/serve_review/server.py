@@ -228,8 +228,10 @@ class ReviewServer:
     async def _close(self, request: Request) -> Response:
         if self._store.load(self._workspace["id"]) is None:
             return self._missing_workspace()
-        if self._waiter_decision is None:
-            return JSONResponse({"error": "Review has a pending waiter"}, status_code=409)
+        if self._waiter_decision is None and self._waiter_error is None:
+            self._waiter_error = "review cancelled"
+            self._release_waiter()
+            self._decided.set()
         try:
             if not self._store.delete(self._workspace["id"]):
                 return self._missing_workspace()
@@ -516,7 +518,6 @@ async def _read_pipe(fd: int) -> bytes:
 async def _serve_detached(
     server: ReviewServer, sock: Any, host: str, port: int, pipe: Any, live_fd: int
 ) -> None:
-
     import uvicorn
 
     loop = asyncio.get_running_loop()
