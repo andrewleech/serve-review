@@ -931,6 +931,19 @@
         section.appendChild(toggle);
         const wrap = document.createElement('div');
         wrap.className = 'section-body-wrap';
+        const clearOutdated = document.createElement('button');
+        clearOutdated.className = 'outdated-clear';
+        clearOutdated.hidden = !Array.from(comments.values()).some(comment => comment.outdated);
+        clearOutdated.textContent = 'Delete outdated comments';
+        clearOutdated.addEventListener('click', () => {
+            for (const [key, comment] of comments) {
+                if (comment.outdated) comments.delete(key);
+            }
+            saveDraft();
+            updateSavedComments();
+            updateCommentCount();
+        });
+        wrap.appendChild(clearOutdated);
         const list = document.createElement('ul');
         list.className = 'saved-comments-list';
         wrap.appendChild(list);
@@ -941,6 +954,10 @@
 
     function updateSavedComments() {
         document.querySelectorAll('.saved-comments-list').forEach(function (list) {
+            const outdatedCount = Array.from(comments.values())
+                .filter(comment => comment.outdated).length;
+            const clearOutdated = list.closest('.section').querySelector('.outdated-clear');
+            clearOutdated.hidden = outdatedCount === 0;
             const toggle = list.closest('.section').querySelector('.section-toggle');
             list.innerHTML = '';
             toggle.textContent = 'Comments (' + comments.size + ')';

@@ -110,7 +110,7 @@ body {
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
 }
 
-.workspace-notice button, .refresh-button, .outdated-action {
+.workspace-notice button, .refresh-button, .outdated-action, .outdated-clear {
     color: var(--text-primary);
     background: var(--bg-hover);
     border: 1px solid var(--border-strong);
@@ -121,7 +121,8 @@ body {
 }
 
 .workspace-notice button:focus-visible, .refresh-button:focus-visible,
-.outdated-action:focus-visible, .hunk-check input:focus-visible {
+.outdated-action:focus-visible, .outdated-clear:focus-visible,
+.hunk-check input:focus-visible {
     outline: 2px solid var(--amber);
     outline-offset: 2px;
 }
@@ -137,6 +138,10 @@ body {
 .hunk-check input { accent-color: var(--green-bright); cursor: pointer; }
 #hunk-progress { color: var(--text-secondary); white-space: nowrap; }
 .outdated-action { margin: 4px; font-size: var(--font-size-xs); }
+.outdated-clear {
+    margin: 8px 4px;
+    font-size: var(--font-size-xs);
+}
 
 
 /* --- Header --- */
