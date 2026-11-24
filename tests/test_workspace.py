@@ -677,6 +677,128 @@ def test_linked_worktrees_share_workspace_but_clone_and_base_do_not(
     assert store.open({**source, "base": "other-base"}, sample_review)["id"] != first["id"]
 
 
+def test_same_remote_branch_reuses_workspace_across_clones_and_reconciles(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, _, clone = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    remote_url = str(repo)
+    source = {
+        "repo_path": str(repo),
+        "base": "main",
+        "head": "feature",
+        "remote_url": remote_url,
+        "branch_ref": "refs/heads/feature",
+    }
+    first = store.open(source, sample_review)
+    draft = {
+        **first["draft"],
+        "comments": [{"body": "keep this comment", "file": "b/lib/header.h", "line": 1}],
+    }
+    store.save(first["id"], draft, first["revision"])
+    store.set_decision(first["id"], ReviewDecision(Decision.APPROVE), first["revision"])
+
+    changed_review = copy.deepcopy(sample_review)
+    changed_file = changed_review.files[0]
+    changed_hunk = changed_file.hunks[0]
+    changed_lines = list(changed_hunk.lines)
+    changed_lines[0] = replace(changed_lines[0], content="changed")
+    changed_review.files[0] = replace(
+        changed_file,
+        hunks=[replace(changed_hunk, lines=changed_lines)],
+    )
+    changed_source = {
+        **source,
+        "repo_path": str(clone),
+        "base": "other-base",
+    }
+    changed = store.open(
+        changed_source,
+        changed_review,
+        source_revision={
+            "base": "b" * 40,
+            "head": "c" * 40,
+            "description": None,
+        },
+    )
+
+    assert changed["id"] == first["id"]
+    assert changed["source"]["repo_path"] == str(clone)
+    assert changed["source_revision"]["head"] == "c" * 40
+    assert changed["source_revision"]["base"] == "b" * 40
+    assert changed["draft"]["comments"][0]["body"] == "keep this comment"
+    assert changed["draft"]["comments"][0]["outdated"] is True
+    assert changed["decision"] is None
+    with pytest.raises(WorkspaceConflict, match="snapshot changed"):
+        store.set_decision(first["id"], ReviewDecision(Decision.APPROVE), first["revision"])
+
+
+def test_remote_branch_submission_replaces_legacy_clone_duplicates(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, _, clone = linked_repositories
+    remote_url = "https://example.test/project/repo.git"
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", remote_url],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(clone), "remote", "set-url", "origin", remote_url],
+        check=True,
+        capture_output=True,
+    )
+    store = WorkspaceStore(tmp_path / "store")
+    source = {"repo_path": str(repo), "base": "main", "head": "feature"}
+    first = store.open(source, sample_review)
+    draft = {
+        **first["draft"],
+        "comments": [{"body": "preserve legacy comment", "file": "b/lib/header.h", "line": 1}],
+    }
+    store.save(first["id"], draft, first["revision"])
+    store.open({**source, "repo_path": str(clone)}, sample_review)
+
+    updated = store.open(
+        {
+            **source,
+            "repo_path": str(clone),
+            "remote_url": remote_url,
+            "branch_ref": "refs/heads/feature",
+        },
+        sample_review,
+    )
+
+    assert updated["source"]["repo_path"] == str(clone)
+    assert any(
+        comment["body"] == "preserve legacy comment" for comment in updated["draft"]["comments"]
+    )
+    assert len(store.list()) == 1
+
+
+def test_same_branch_name_on_different_remotes_stays_separate(
+    tmp_path, sample_review, linked_repositories
+):
+    repo, _, clone = linked_repositories
+    store = WorkspaceStore(tmp_path / "store")
+    source = {
+        "repo_path": str(repo),
+        "base": "main",
+        "head": "feature",
+        "remote_url": "https://example.test/first/repo.git",
+        "branch_ref": "refs/heads/feature",
+    }
+    first = store.open(source, sample_review)
+    second = store.open(
+        {
+            **source,
+            "repo_path": str(clone),
+            "remote_url": "https://example.test/second/repo.git",
+        },
+        sample_review,
+    )
+    assert second["id"] != first["id"]
+
+
 @pytest.mark.parametrize("ref", ["HEAD", "feature~1", "refs/worktree/local"])
 def test_checkout_local_refs_do_not_share_workspace(
     tmp_path, sample_review, linked_repositories, ref

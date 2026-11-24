@@ -63,10 +63,28 @@ def _source(source: dict[str, Any]) -> dict[str, Any]:
         "base": source["base"],
         "base_identity": source.get("base_identity"),
         "head": source["head"],
+        "remote_url": source.get("remote_url"),
+        "branch_ref": source.get("branch_ref"),
         "description_path": description,
         "description": source.get("description"),
         "mode": source.get("mode"),
     }
+
+
+def _remote_identity(remote_url: str) -> str:
+    """Normalise URL case and trailing Git suffixes for stable identity."""
+    remote_url = remote_url.strip().rstrip("/")
+    if remote_url.endswith(".git"):
+        remote_url = remote_url[:-4]
+    if "://" in remote_url:
+        scheme, remainder = remote_url.split("://", 1)
+        host, separator, path = remainder.partition("/")
+        return f"{scheme.lower()}://{host.lower()}{separator}{path}"
+    if ":" in remote_url and "@" in remote_url.split(":", 1)[0]:
+        user_host, path = remote_url.split(":", 1)
+        user, host = user_host.rsplit("@", 1)
+        return f"{user.lower()}@{host.lower()}:{path}"
+    return remote_url
 
 
 def _canonical_ref(repo: str, ref: str) -> str:
@@ -109,6 +127,11 @@ def _common_dir(repo: str) -> str:
 
 
 def _identity(source: dict[str, Any], common: str) -> str:
+    remote_url = source.get("remote_url")
+    branch_ref = source.get("branch_ref")
+    if remote_url and branch_ref and branch_ref.startswith("refs/heads/"):
+        return _digest(["remote-branch", _remote_identity(remote_url), branch_ref])
+
     def shared(ref: str) -> bool:
         if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref):
             return True
@@ -118,6 +141,18 @@ def _identity(source: dict[str, Any], common: str) -> str:
 
     scope = common if shared(source["base"]) and shared(source["head"]) else source["repo_path"]
     return _digest([scope, source.get("base_identity") or source["base"], source["head"]])
+
+
+def _workspace_source(source: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+    source = _source(source)
+    for name in ("base", "head"):
+        source[name] = _canonical_ref(source["repo_path"], source[name])
+    if source.get("branch_ref"):
+        source["branch_ref"] = _canonical_ref(source["repo_path"], source["branch_ref"])
+    elif source.get("head", "").startswith("refs/heads/"):
+        source["branch_ref"] = source["head"]
+    common = _common_dir(source["repo_path"])
+    return source, common, _identity(source, common)
 
 
 def _missing_worktree_common(repo: str, commons: set[str]) -> str | None:
@@ -133,14 +168,6 @@ def _missing_worktree_common(repo: str, commons: set[str]) -> str | None:
             except (OSError, UnicodeError):
                 continue
     return next(iter(matches)) if len(matches) == 1 else None
-
-
-def _workspace_source(source: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
-    source = _source(source)
-    for name in ("base", "head"):
-        source[name] = _canonical_ref(source["repo_path"], source[name])
-    common = _common_dir(source["repo_path"])
-    return source, common, _identity(source, common)
 
 
 def source_status(source: dict[str, Any]) -> dict[str, Any]:
@@ -266,6 +293,36 @@ def reconcile_draft(
     return result
 
 
+def _configured_remote(repo: str, head: str) -> str | None:
+    branch_ref = _canonical_ref(repo, head)
+    if not branch_ref.startswith("refs/heads/"):
+        return None
+    branch = branch_ref.removeprefix("refs/heads/")
+    try:
+        remote = subprocess.run(
+            ["git", "-C", repo, "config", "--get", f"branch.{branch}.remote"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        remote = "origin"
+    if not remote or remote == ".":
+        return None
+    try:
+        return (
+            subprocess.run(
+                ["git", "-C", repo, "remote", "get-url", remote],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            or None
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 class WorkspaceStore:
     """Store workspaces as private, atomically replaced JSON files."""
 
@@ -383,7 +440,7 @@ class WorkspaceStore:
                 os.close(fd)
             return True
 
-    def _list_locked(self) -> list[dict[str, Any]]:
+    def _list_locked(self, *, migrate_remote_branches: bool = False) -> list[dict[str, Any]]:
         states = []
         for path in self.root.glob("*.json"):
             if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
@@ -412,6 +469,29 @@ class WorkspaceStore:
                 if found_common:
                     state["git_common_dir"] = found_common
                     self._write(state)
+        if migrate_remote_branches:
+            for state in states:
+                source = state["source"]
+                repo = source.get("repo_path")
+                if source.get("remote_url") or not repo or not Path(repo).is_dir():
+                    continue
+                branch_ref = _canonical_ref(repo, source.get("head", ""))
+                if not branch_ref.startswith("refs/heads/"):
+                    continue
+                remote_url = _configured_remote(repo, branch_ref)
+                if not remote_url:
+                    continue
+                source["remote_url"] = remote_url
+                source["branch_ref"] = branch_ref
+                try:
+                    fd = self._lease(state["id"], exclusive=True)
+                except WorkspaceInUse:
+                    continue
+                else:
+                    try:
+                        self._write(state)
+                    finally:
+                        os.close(fd)
         return states
 
     def list(self) -> list[dict[str, Any]]:
@@ -456,7 +536,12 @@ class WorkspaceStore:
         review: ReviewRequest,
         source_revision: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        states = self._list_locked()
+        remote_branch_identity = bool(
+            source.get("remote_url")
+            and source.get("branch_ref")
+            and source["branch_ref"].startswith("refs/heads/")
+        )
+        states = self._list_locked(migrate_remote_branches=remote_branch_identity)
         # A missing legacy checkout can still be identified from the incoming
         # repository's retained worktree metadata.
         for state in states:
@@ -490,9 +575,54 @@ class WorkspaceStore:
             ):
                 source["description_path"] = state["source"].get("description_path")
                 source["description"] = state["source"].get("description")
-            if not active and state["source"] != source:
-                state["source"] = source
-                self._write(state)
+            if not remote_branch_identity:
+                if not active and state["source"] != source:
+                    state["source"] = source
+                    self._write(state)
+                return state
+
+            snapshot = self._snapshot(source, review, source_revision)
+            data = review.to_dict()
+            changed = data != state["review"] or snapshot != state["source_revision"]
+            if active:
+                if changed:
+                    raise WorkspaceConflict(
+                        "Remote branch workspace has active waiters and a changed snapshot"
+                    )
+                return state
+
+            state["source"] = source
+            if changed:
+                state["draft"] = reconcile_draft(state["draft"], state["review"], data)
+                state["draft_version"] = state.get("draft_version", 0) + 1
+                state["review"] = data
+                state["source_revision"] = snapshot
+                state["generation"] = uuid.uuid4().hex
+                state["revision"] = _digest([data, snapshot, state["generation"]])
+                state["decision"] = None
+                state["decision_revision"] = None
+
+            merged_comments = list(state["draft"].get("comments", []))
+            for duplicate in matches:
+                if duplicate is state:
+                    continue
+                carried = reconcile_draft(duplicate["draft"], duplicate["review"], data)[
+                    "comments"
+                ]
+                for comment in carried:
+                    if comment not in merged_comments:
+                        merged_comments.append(comment)
+                fd = self._lease(duplicate["id"], exclusive=True)
+                try:
+                    self._path(duplicate["id"]).unlink()
+                    with contextlib.suppress(OSError):
+                        (self.root / (".lease-" + duplicate["id"])).unlink()
+                finally:
+                    os.close(fd)
+            if merged_comments != state["draft"].get("comments", []):
+                state["draft"]["comments"] = merged_comments
+                state["draft_version"] = state.get("draft_version", 0) + 1
+            self._write(state)
             return state
         snapshot = self._snapshot(source, review, source_revision)
         data = review.to_dict()

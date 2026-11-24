@@ -244,17 +244,22 @@ def _run_review(
     resolved_base = base
     resolved_head = head
     base_identity = None
+    remote_name = "origin"
+    remote_url = None
+    branch_ref = None
     if mode == "hook":
         from io import StringIO
 
         # Git passes <remote-name> <remote-url> as positional args to pre-push hooks.
         remote_name = hook_args[0] if len(hook_args) > 0 else "origin"
-        remote_url = hook_args[1] if len(hook_args) > 1 else ""
+        remote_url = hook_args[1] if len(hook_args) > 1 else None
         push_input = sys.stdin.read()
         if any(len(line.split()) != 4 for line in push_input.splitlines() if line.strip()):
             raise ValueError("invalid pre-push input")
         pushes = parse_push_stdin(
-            StringIO(push_input), remote_name=remote_name, remote_url=remote_url
+            StringIO(push_input),
+            remote_name=remote_name,
+            remote_url=remote_url or "",
         )
         if len(pushes) > 1:
             raise ValueError("push contains multiple refs; push each ref separately for review")
@@ -271,6 +276,7 @@ def _run_review(
             if push_info.local_ref.startswith("refs/heads/")
             else push_info.local_sha
         )
+        branch_ref = push_info.remote_ref
         refresh_fn = lambda: build_review_request(push_info)  # noqa: E731
     elif base is not None or head is not None:
         resolved_base = base or _find_default_branch()
@@ -311,11 +317,24 @@ def _run_review(
 
         refresh_fn = refresh_review
 
+    remote_name = review.push_info.remote_name or remote_name
+    remote_url = remote_url or review.push_info.remote_url or None
+    if not remote_url:
+        import subprocess
+
+        try:
+            remote_url = run_git("remote", "get-url", remote_name)
+        except subprocess.CalledProcessError:
+            remote_url = None
+    if branch_ref is None and resolved_head and resolved_head.startswith("refs/heads/"):
+        branch_ref = resolved_head
     source: dict[str, object] = {
         "repo_path": review.push_info.repo_path,
         "base": resolved_base,
         "base_identity": base_identity,
         "head": resolved_head,
+        "remote_url": remote_url,
+        "branch_ref": branch_ref,
         "description_path": str(pr_description_file) if pr_description_file else None,
         "description": pr_description,
         "mode": mode,
