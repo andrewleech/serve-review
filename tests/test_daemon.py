@@ -614,9 +614,10 @@ class TestOrphan:
             if daemon.queue.get_review(review_id) is None:
                 break
             await asyncio.sleep(0.1)
-        assert (
-            daemon.queue.get_review(review_id) is None
-        ), f"review {review_id} not reaped after orphan; original delay {original_reap_delay}s"
+        message = (
+            f"review {review_id} not reaped after orphan; original delay {original_reap_delay}s"
+        )
+        assert daemon.queue.get_review(review_id) is None, message
 
 
 class TestConcurrentReviews:
