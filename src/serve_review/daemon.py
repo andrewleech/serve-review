@@ -247,10 +247,12 @@ class ReviewQueue:
         self.store = WorkspaceStore()
         self._workspace_ids: set[str] = set()
         self._pending_pushes: dict[str, dict[str, tuple[str, str] | None]] = {}
+        self._trusted_repos: dict[str, str] = {}
         self._waiter_decisions: dict[str, asyncio.Future[ReviewDecision]] = {}
         self._waiter_leases: dict[str, int] = {}
-        self._trusted_repos: dict[str, str] = {}
         self._connected_waiters: set[str] = set()
+        self._waiter_cancel_generations: dict[str, int] = {}
+        self._cancel_poll_interval = 0.1
         for workspace in self.store.list():
             review = ReviewRequest.from_dict(workspace["review"])
             review_id = workspace["id"]
@@ -282,13 +284,17 @@ class ReviewQueue:
     def submit_workspace(
         self, source: dict[str, Any], review: ReviewRequest
     ) -> tuple[str, None, str | None]:
-        workspace, lease = self.store.open_waiting(
+        workspace, lease, cancel_generation = self.store.open_waiting_with_generation(
             source, review, source_revision=source.get("source_revision")
         )
         review_id = workspace["id"]
         self._workspace_ids.add(review_id)
         token = uuid.uuid4().hex
         self._waiter_decisions[token] = asyncio.get_running_loop().create_future()
+        self._waiter_cancel_generations[token] = cancel_generation
+        asyncio.get_running_loop().call_later(
+            self._cancel_poll_interval, self._poll_cancel_request, review_id, token
+        )
         self._waiter_leases[token] = lease
         pending = None
         if source.get("mode") in ("hook", "claude-hook"):
@@ -336,9 +342,21 @@ class ReviewQueue:
     def _remove_waiter(self, review_id: str, token: str) -> None:
         self._pending_pushes.get(review_id, {}).pop(token, None)
         self._waiter_decisions.pop(token, None)
+        self._waiter_cancel_generations.pop(token, None)
         lease = self._waiter_leases.pop(token, None)
         if lease is not None:
             self.store.release_waiter(lease)
+
+    def _poll_cancel_request(self, review_id: str, token: str) -> None:
+        baseline = self._waiter_cancel_generations.get(token)
+        if baseline is None:
+            return
+        if self.store.cancel_requested_since(review_id, baseline):
+            self.cancel_waiters(review_id)
+            return
+        asyncio.get_running_loop().call_later(
+            self._cancel_poll_interval, self._poll_cancel_request, review_id, token
+        )
 
     def submit(self, review: ReviewRequest, diff_hash: str) -> tuple[str, CachedDecision | None]:
         """Add a review to the queue, or replay a cached decision if one exists.
@@ -453,6 +471,7 @@ class ReviewQueue:
                     self.store.release_waiter(lease)
             else:
                 self._remove_waiter(review_id, token)
+            self._waiter_cancel_generations.pop(token, None)
 
     def cancel(self, review_id: str) -> bool:
         """Browser-initiated dismiss of a pending review.
@@ -1019,18 +1038,26 @@ class DaemonServer:
 
     async def _delete_workspace(self, request: Request) -> Response:
         review_id = request.path_params["id"]
-        if review_id not in self.queue._workspace_ids:
+        if review_id not in self.queue._workspace_ids and self.queue.store.load(review_id) is None:
             return JSONResponse({"error": "not found"}, status_code=404)
+        cancel_generation = self.queue.store.request_cancel(review_id)
         self.queue.cancel_waiters(review_id)
-        try:
-            removed = self.queue.store.delete(review_id)
-        except WorkspaceInUse as exc:
-            return JSONResponse({"error": str(exc)}, status_code=409)
+        deadline = asyncio.get_running_loop().time() + 5
+        while True:
+            try:
+                removed = self.queue.store.delete(review_id)
+                break
+            except WorkspaceInUse:
+                if asyncio.get_running_loop().time() >= deadline:
+                    self.queue.store.clear_cancel_request(review_id, cancel_generation)
+                    return JSONResponse(
+                        {"error": "Timed out waiting for review waiters to cancel"},
+                        status_code=409,
+                    )
+                await asyncio.sleep(0.05)
         if not removed:
             if not self._remove_missing_workspace(review_id):
-                return JSONResponse(
-                    {"error": "workspace changed or has active waiters"}, status_code=409
-                )
+                return JSONResponse({"error": "workspace changed while deleting"}, status_code=409)
             return JSONResponse({"status": "removed"})
         self.queue._workspace_ids.discard(review_id)
         self.queue._pending_pushes.pop(review_id, None)

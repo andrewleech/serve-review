@@ -1268,36 +1268,32 @@ class TestWorkspaceEndpoints:
         else:
             assert token not in daemon.queue._waiter_decisions
 
-    async def test_delete_rejects_external_waiter_lease(
+    async def test_delete_cancels_waiter_in_another_daemon(
         self,
         client: AsyncClient,
         daemon: DaemonServer,
         sample_review: ReviewRequest,
         source_state: tuple[dict, dict],
     ) -> None:
-        source = source_state[0]
-        submission = (
-            await client.post(
-                "/api/queue", json={"review": sample_review.to_dict(), "source": source}
-            )
-        ).json()
-        review_id = submission["review_id"]
-        daemon.queue._expire_waiter(review_id, submission["waiter_token"])
-        other_store = WorkspaceStore(daemon.queue.store.root)
-        workspace, lease = other_store.open_waiting(source, sample_review)
-        assert workspace["id"] == review_id
+        second = DaemonServer(host="127.0.0.1", port=8568)
+        second.queue.store = WorkspaceStore(daemon.queue.store.root)
+        source = {**source_state[0], "mode": "hook"}
+        review_id, _, token = second.queue.submit_workspace(source, sample_review)
+        second.queue._connected_waiters.add(token)
+        future = second.queue._waiter_decisions[token]
         events = daemon.queue.subscribe_browser()
-        try:
-            response = await client.delete(f"/api/workspaces/{review_id}")
-            assert response.status_code == 409
-            assert other_store.load(review_id) is not None
-            assert events.empty()
-        finally:
-            other_store.release_waiter(lease)
         response = await client.delete(f"/api/workspaces/{review_id}")
         assert response.status_code == 200
-        assert other_store.load(review_id) is None
+        assert second.queue._pending_pushes[review_id] == {}
+        assert second.queue._waiter_leases == {}
+        with pytest.raises(RuntimeError, match="review cancelled"):
+            future.result()
+        assert daemon.queue.store.load(review_id) is None
         assert events.get_nowait() == {"event": "review_removed", "id": review_id}
+        reopened_id, _, reopened_token = second.queue.submit_workspace(source, sample_review)
+        assert reopened_id == review_id
+        assert not second.queue._waiter_decisions[reopened_token].done()
+        second.queue.cancel_waiters(review_id)
 
     async def test_delete_reaps_workspace_removed_by_another_process(
         self,

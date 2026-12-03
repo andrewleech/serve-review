@@ -391,11 +391,90 @@ class WorkspaceStore:
         review: ReviewRequest,
         source_revision: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], int]:
+        state, fd, _ = self.open_waiting_with_generation(source, review, source_revision)
+        return state, fd
+
+    def open_waiting_with_generation(
+        self,
+        source: dict[str, Any],
+        review: ReviewRequest,
+        source_revision: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], int, int]:
         source, common, identity = _workspace_source(source)
         with self._locked():
             state = self._open_locked(source, common, identity, review, source_revision)
+            generation, pending = self._cancel_state_locked(state["id"])
+            if pending:
+                raise WorkspaceInUse("Workspace deletion is pending")
             fd = self._lease(state["id"], exclusive=False)
-            return state, fd
+            return state, fd, generation
+
+    def _cancel_path(self, workspace_id: str) -> Path:
+        self._path(workspace_id)
+        return self.root / (".cancel-" + workspace_id)
+
+    def _cancel_state_locked(self, workspace_id: str) -> tuple[int, bool]:
+        try:
+            value = json.loads(self._cancel_path(workspace_id).read_text(encoding="ascii"))
+        except FileNotFoundError:
+            return 0, False
+        if isinstance(value, int):
+            return value, False
+        generation = int(value["generation"])
+        pending = bool(value["pending"])
+        if pending and float(value["expires_at"]) <= time.time():
+            self._write_cancel_state(workspace_id, generation, False)
+            pending = False
+        return generation, pending
+
+    def _cancel_generation_locked(self, workspace_id: str) -> int:
+        return self._cancel_state_locked(workspace_id)[0]
+
+    def cancel_requested_since(self, workspace_id: str, generation: int) -> bool:
+        with self._locked():
+            current, pending = self._cancel_state_locked(workspace_id)
+            return pending and current != generation
+
+    def _write_cancel_state(
+        self,
+        workspace_id: str,
+        generation: int,
+        pending: bool,
+        expires_at: float | None = None,
+    ) -> None:
+        path = self._cancel_path(workspace_id)
+        fd, name = tempfile.mkstemp(prefix=".cancel-", dir=self.root)
+        try:
+            value: dict[str, int | float | bool] = {
+                "generation": generation,
+                "pending": pending,
+            }
+            if expires_at is not None:
+                value["expires_at"] = expires_at
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                json.dump(value, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name)
+
+    def cancel_generation(self, workspace_id: str) -> int:
+        with self._locked():
+            return self._cancel_generation_locked(workspace_id)
+
+    def request_cancel(self, workspace_id: str) -> int:
+        with self._locked():
+            generation = self._cancel_generation_locked(workspace_id) + 1
+            self._write_cancel_state(workspace_id, generation, True, time.time() + 10)
+            return generation
+
+    def clear_cancel_request(self, workspace_id: str, generation: int) -> None:
+        with self._locked():
+            current, pending = self._cancel_state_locked(workspace_id)
+            if pending and current == generation:
+                self._write_cancel_state(workspace_id, generation, False)
 
     def _load(self, workspace_id: str) -> dict[str, Any] | None:
         try:
@@ -436,6 +515,8 @@ class WorkspaceStore:
                 path.unlink()
                 with contextlib.suppress(OSError):
                     (self.root / (".lease-" + workspace_id)).unlink()
+                with contextlib.suppress(OSError):
+                    self._cancel_path(workspace_id).unlink()
             finally:
                 os.close(fd)
             return True
@@ -551,6 +632,8 @@ class WorkspaceStore:
                     state["git_common_dir"] = resolved
                     self._write(state)
         matches = [state for state in states if self.identity(state) == identity]
+        if any(self._cancel_state_locked(state["id"])[1] for state in matches):
+            raise WorkspaceInUse("Workspace deletion is pending")
         active = []
         for state in matches:
             try:

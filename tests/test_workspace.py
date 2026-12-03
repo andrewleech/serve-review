@@ -457,6 +457,42 @@ def test_waiter_leases_protect_workspace_across_store_instances(
     assert first.delete(reopened["id"])
 
 
+def test_pending_cancel_blocks_new_waiters_until_cleared(tmp_path, source, sample_review):
+    first = WorkspaceStore(tmp_path / "store")
+    second = WorkspaceStore(tmp_path / "store")
+    workspace, lease = first.open_waiting(source, sample_review)
+    first.release_waiter(lease)
+
+    generation = first.request_cancel(workspace["id"])
+    with pytest.raises(WorkspaceInUse, match="deletion is pending"):
+        second.open_waiting(source, sample_review)
+
+    first.clear_cancel_request(workspace["id"], generation)
+    reopened, lease = second.open_waiting(source, sample_review)
+    try:
+        assert reopened["id"] == workspace["id"]
+    finally:
+        second.release_waiter(lease)
+
+
+def test_abandoned_cancel_request_expires(tmp_path, source, sample_review, monkeypatch):
+    import serve_review.workspace as workspace_module
+
+    now = [100.0]
+    monkeypatch.setattr(workspace_module.time, "time", lambda: now[0])
+    store = WorkspaceStore(tmp_path / "store")
+    workspace, lease = store.open_waiting(source, sample_review)
+    store.release_waiter(lease)
+    store.request_cancel(workspace["id"])
+
+    now[0] = 111.0
+    reopened, lease = store.open_waiting(source, sample_review)
+    try:
+        assert reopened["id"] == workspace["id"]
+    finally:
+        store.release_waiter(lease)
+
+
 def test_cleanup_removes_unavailable_workspace_after_waiter_releases(
     tmp_path, source, revisions, sample_review
 ):

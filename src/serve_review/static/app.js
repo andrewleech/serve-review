@@ -2311,7 +2311,8 @@
             const url = mode === 'daemon' ? '/api/workspaces/' + encodeURIComponent(id) : '/api/workspace';
             const response = await fetch(url, { method: 'DELETE' });
             if (response.status === 409) {
-                throw new Error('This review is still active in a serve-review process. Finish or cancel it before removing the workspace.');
+                const result = await response.json();
+                throw new Error(result.error || 'Could not remove workspace.');
             }
             if (!response.ok && response.status !== 404) throw new Error('Could not remove workspace.');
             const state = draftStates.get(id);
